@@ -84,6 +84,8 @@ import com.example.ui.MainUiState
 import com.example.ui.MainViewModel
 import com.example.ui.NfcHardwareStatus
 import com.example.ui.components.AppInfoDialog
+import com.example.ui.components.AppUpdateDialog
+import com.example.ui.components.AppUpdateLauncher
 import com.example.ui.components.BdsConnectionFooter
 import com.example.ui.components.BdsTopHeader
 import com.example.ui.components.ChipEditorDialog
@@ -217,6 +219,20 @@ class MainActivity : FragmentActivity() {
                             onOpenNfcSettings = { openNfcSettings() }
                         )
                     }
+                }
+
+                val availableUpdate = uiState.availableUpdate
+                if (availableUpdate != null) {
+                    val context = LocalContext.current
+                    AppUpdateDialog(
+                        updateInfo = availableUpdate,
+                        onUpdateNow = {
+                            suppressNextAutoLock = true
+                            AppUpdateLauncher.openUpdateUrl(context, availableUpdate.apkUrl)
+                            viewModel.dismissUpdateDialog()
+                        },
+                        onDismissLater = viewModel::dismissUpdateDialog
+                    )
                 }
             }
         }

@@ -57,6 +57,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.BuildConfig
 import com.example.R
 import com.example.data.firebase.PortalConnectionStatus
 import com.example.data.firebase.PortalDatabaseUiState
@@ -686,13 +687,14 @@ fun BdsConnectionFooter(
                 )
             }
             Text(
-                text = "${portalDb.cipy.size} čipů • ${portalDb.obyvatele.size} bytů",
+                text = "Verze: ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) • ${portalDb.cipy.size} čipů",
                 style = MaterialTheme.typography.labelSmall,
                 fontWeight = FontWeight.SemiBold,
                 color = BdsNavy,
                 modifier = Modifier
                     .clickable(onClick = onReconnect)
                     .padding(start = 8.dp)
+                    .testTag("footer_installed_version_label")
             )
         }
     }

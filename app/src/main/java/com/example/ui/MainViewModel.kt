@@ -9,6 +9,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.BuildConfig
 import com.example.R
 import com.example.data.excel.ColumnAutoDetector
 import com.example.data.excel.ImportColumnMapping
@@ -22,6 +23,7 @@ import com.example.data.firebase.FirebaseRegistrationRepository
 import com.example.data.firebase.FirestoreOfflineSupport
 import com.example.data.firebase.GlobalServicePolicy
 import com.example.data.firebase.HandoverActionType
+import com.example.data.firebase.InfocipVerzeDocument
 import com.example.data.firebase.NetworkConnectivityMonitor
 import com.example.data.firebase.ObyvatelDocument
 import com.example.data.firebase.PortalCollectionBatch
@@ -131,6 +133,8 @@ class MainViewModel(
     private val pendingImportFlow = MutableStateFlow<ParsedTable?>(null)
     private val isBusyFlow = MutableStateFlow(false)
     private val portalReconnectNonce = MutableStateFlow(0)
+    private val remoteVersionFlow = MutableStateFlow<InfocipVerzeDocument?>(null)
+    private val dismissedUpdateVersionCodeFlow = MutableStateFlow<Int?>(null)
 
     private val prefsTodayNfcCountFlow = MutableStateFlow(
         authManager.getTodayNfcScanCount(currentDateKey())
@@ -362,6 +366,40 @@ class MainViewModel(
                 started = SharingStarted.Eagerly,
                 initialValue = PredavaciFormularTemplate()
             )
+
+    private val portalVersionStream: StateFlow<InfocipVerzeDocument?> =
+        combine(firebaseUserFlow, portalReconnectNonce) { user, nonce -> user to nonce }
+            .flatMapLatest { _ ->
+                portalRepository.observeInfocipVerze()
+                    .catch { error ->
+                        val fsErr = unwrapFirestoreException(error)
+                        if (fsErr == null && error is CancellationException) throw error
+                        Log.w(TAG, "Chyba odběru verze aplikace (nastaveni/infocip_verze)", fsErr ?: error)
+                        emit(remoteVersionFlow.value)
+                    }
+            }
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.Eagerly,
+                initialValue = null
+            )
+
+    private val availableUpdateFlow: Flow<InfocipVerzeDocument?> = combine(
+        portalVersionStream,
+        remoteVersionFlow,
+        dismissedUpdateVersionCodeFlow
+    ) { liveVersion, fetchedVersion, dismissedCode ->
+        val candidate = listOfNotNull(liveVersion, fetchedVersion)
+            .maxByOrNull { it.versionCode }
+        if (candidate != null &&
+            candidate.isNewerThan(BuildConfig.VERSION_CODE) &&
+            candidate.versionCode != dismissedCode
+        ) {
+            candidate
+        } else {
+            null
+        }
+    }
 
     private val portalProtokolyPendingStream: StateFlow<Boolean> =
         combine(firebaseUserFlow, portalReconnectNonce) { user, nonce -> user to nonce }
@@ -669,6 +707,7 @@ class MainViewModel(
         activeResidentPopupFlow,
         handoverDialogsFlow,
         pendingImportFlow,
+        availableUpdateFlow,
         isBusyFlow
     ) { values ->
         val nfcStatus = values[0] as NfcHardwareStatus
@@ -677,7 +716,8 @@ class MainViewModel(
         @Suppress("UNCHECKED_CAST")
         val handoverPair = values[3] as Pair<HandoverProtocolDraft?, HandoverPreviewPayload?>
         val pendingImport = values[4] as ParsedTable?
-        val isBusy = values[5] as Boolean
+        val availableUpdate = values[5] as InfocipVerzeDocument?
+        val isBusy = values[6] as Boolean
         DialogSnapshot(
             nfcStatus = nfcStatus,
             scanPopup = scanPopup,
@@ -685,6 +725,7 @@ class MainViewModel(
             handoverDraft = handoverPair.first,
             handoverPreview = handoverPair.second,
             pendingImport = pendingImport,
+            availableUpdate = availableUpdate,
             isBusy = isBusy
         )
     }
@@ -776,6 +817,7 @@ class MainViewModel(
             handoverDraft = dialogs.handoverDraft,
             handoverPreview = dialogs.handoverPreview,
             pendingImport = dialogs.pendingImport,
+            availableUpdate = dialogs.availableUpdate,
             isBusy = dialogs.isBusy
         )
     }.stateIn(
@@ -2022,6 +2064,29 @@ class MainViewModel(
         val historyFilter: HistoryFilter
     )
 
+    init {
+        checkForAppUpdate()
+    }
+
+    fun checkForAppUpdate() {
+        viewModelScope.launch {
+            val isOnline = networkMonitor.refresh()
+            portalRepository.getInfocipVerze(isOnline = isOnline)
+                .onSuccess { doc ->
+                    if (doc != null) {
+                        remoteVersionFlow.value = doc
+                    }
+                }
+        }
+    }
+
+    fun dismissUpdateDialog() {
+        val currentAvailable = portalVersionStream.value ?: remoteVersionFlow.value
+        if (currentAvailable != null) {
+            dismissedUpdateVersionCodeFlow.value = currentAvailable.versionCode
+        }
+    }
+
     private data class DialogSnapshot(
         val nfcStatus: NfcHardwareStatus,
         val scanPopup: ScanPopupState?,
@@ -2029,6 +2094,7 @@ class MainViewModel(
         val handoverDraft: HandoverProtocolDraft?,
         val handoverPreview: HandoverPreviewPayload?,
         val pendingImport: ParsedTable?,
+        val availableUpdate: InfocipVerzeDocument?,
         val isBusy: Boolean
     )
 

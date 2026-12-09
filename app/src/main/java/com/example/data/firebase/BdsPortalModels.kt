@@ -630,6 +630,48 @@ data class PredavaciProtokolRecord(
     }
 }
 
+@Keep
+@IgnoreExtraProperties
+data class InfocipVerzeDocument(
+    val versionCode: Int = 0,
+    val versionName: String = "",
+    val apkUrl: String = DEFAULT_APK_URL,
+    val updatedAt: Timestamp? = null
+) {
+    fun isNewerThan(installedVersionCode: Int): Boolean =
+        versionCode > installedVersionCode && apkUrl.isNotBlank()
+
+    fun formatUpdateDialogMessage(): String =
+        "Je k dispozici nová verze BDS INFO čip (v$versionName). Chcete ji nyní stáhnout a nainstalovat?"
+
+    companion object {
+        const val DEFAULT_APK_URL = "https://bds-infocip-dl.web.app/bds-infocip.apk"
+        const val DIALOG_TITLE = "Dostupná aktualizace aplikace"
+
+        fun fromMap(data: Map<String, Any?>): InfocipVerzeDocument {
+            val code = coerceFirestoreIntOrNull(data["versionCode"]) ?: 0
+            val rawName = coerceFirestoreString(data["versionName"])
+            val resolvedName = rawName.ifEmpty { if (code > 0) "1.0.$code" else "" }
+            val resolvedUrl = coerceFirestoreString(data["apkUrl"]).ifEmpty { DEFAULT_APK_URL }
+            return InfocipVerzeDocument(
+                versionCode = code,
+                versionName = resolvedName,
+                apkUrl = resolvedUrl,
+                updatedAt = data["updatedAt"] as? Timestamp
+            )
+        }
+
+        fun fromSnapshot(doc: DocumentSnapshot): InfocipVerzeDocument? {
+            if (!doc.exists()) return null
+            val data = doc.data ?: return null
+            val parsed = fromMap(data)
+            val ts = parsed.updatedAt
+                ?: doc.getTimestamp("updatedAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            return parsed.copy(updatedAt = ts)
+        }
+    }
+}
+
 data class PortalCollectionBatch<T>(
     val items: List<T>,
     val isFromCache: Boolean = false,

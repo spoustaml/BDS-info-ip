@@ -176,6 +176,13 @@ class BdsPortalRepository(
             }
             .getOrNull()
 
+    private fun safeParseInfocipVerze(doc: DocumentSnapshot): InfocipVerzeDocument? =
+        runCatching { InfocipVerzeDocument.fromSnapshot(doc) }
+            .onFailure { err ->
+                Log.w(TAG, "Nepodařilo se načíst verzi aplikace $COLLECTION_NASTAVENI/$DOC_INFOCIP_VERZE: ${err.message}", err)
+            }
+            .getOrNull()
+
     /**
      * Real-time listener for shared handover form configuration & appearance (`nastaveni/predavaci_formular`).
      */
@@ -187,6 +194,38 @@ class BdsPortalRepository(
                 unwrapAndLogFirestoreError(error, OperationType.GET, docRef.path)
                 throw error
             }
+    }
+
+    /**
+     * Real-time listener for latest published APK version metadata (`nastaveni/infocip_verze`).
+     */
+    fun observeInfocipVerze(): Flow<InfocipVerzeDocument?> {
+        val docRef = db.collection(COLLECTION_NASTAVENI).document(DOC_INFOCIP_VERZE)
+        return docRef.snapshots(MetadataChanges.INCLUDE)
+            .map(::safeParseInfocipVerze)
+            .catch { error ->
+                unwrapAndLogFirestoreError(error, OperationType.GET, docRef.path)
+                throw error
+            }
+    }
+
+    suspend fun getInfocipVerze(isOnline: Boolean = true): Result<InfocipVerzeDocument?> {
+        val docRef = db.collection(COLLECTION_NASTAVENI).document(DOC_INFOCIP_VERZE)
+        return try {
+            val snap = if (!isOnline) {
+                getFromCacheOrNull(docRef)
+            } else {
+                withTimeoutOrNull(ONLINE_READ_TIMEOUT_MS) {
+                    docRef.get(Source.DEFAULT).await()
+                } ?: getFromCacheOrNull(docRef)
+            }
+            Result.success(snap?.let(::safeParseInfocipVerze))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logPortalFirestoreError(e, OperationType.GET, docRef.path)
+            Result.failure(e)
+        }
     }
 
     /**
@@ -484,6 +523,7 @@ class BdsPortalRepository(
         const val COLLECTION_OBYVATELE = "obyvatele"
         const val COLLECTION_NASTAVENI = "nastaveni"
         const val DOC_PREDAVACI_FORMULAR = "predavaci_formular"
+        const val DOC_INFOCIP_VERZE = "infocip_verze"
         const val COLLECTION_PREDAVACI_PROTOKOLY = "predavaci_protokoly"
     }
 }

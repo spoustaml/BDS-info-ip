@@ -516,4 +516,32 @@ class BdsPortalModelsTest {
         assertEquals("KOČÁRKÁRNA", ostatni["puvodniOznaceni"])
         assertEquals(serverTs, ostatni["updatedAt"])
     }
+
+    @Test
+    fun `InfocipVerzeDocument parses Firestore fields, compares versionCode, and formats Czech update dialog message`() {
+        val ts = com.google.firebase.Timestamp(1767225600L, 0)
+        val doc = com.example.data.firebase.InfocipVerzeDocument.fromMap(
+            mapOf(
+                "versionCode" to 25L,
+                "versionName" to "1.0.25",
+                "apkUrl" to "https://bds-infocip-dl.web.app/bds-infocip.apk",
+                "updatedAt" to ts
+            )
+        )
+        assertEquals(25, doc.versionCode)
+        assertEquals("1.0.25", doc.versionName)
+        assertEquals("https://bds-infocip-dl.web.app/bds-infocip.apk", doc.apkUrl)
+        assertEquals(ts, doc.updatedAt)
+        assertEquals(true, doc.isNewerThan(24))
+        assertEquals(false, doc.isNewerThan(25))
+        assertEquals(false, doc.isNewerThan(10500001))
+        assertEquals(
+            "Dostupná aktualizace aplikace",
+            com.example.data.firebase.InfocipVerzeDocument.DIALOG_TITLE
+        )
+        assertEquals(
+            "Je k dispozici nová verze BDS INFO čip (v1.0.25). Chcete ji nyní stáhnout a nainstalovat?",
+            doc.formatUpdateDialogMessage()
+        )
+    }
 }

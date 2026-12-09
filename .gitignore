@@ -16,5 +16,8 @@
 local.properties
 .env
 debug.keystore
+app/release.jks
+my-upload-key.jks
+hosting-dist/
 *-debug.log
 

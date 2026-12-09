@@ -17,8 +17,12 @@ val verMajor = versionProps.getProperty("VERSION_MAJOR", "1").trim().toInt()
 val verMinor = versionProps.getProperty("VERSION_MINOR", "5").trim().toInt()
 val verPatch = versionProps.getProperty("VERSION_PATCH", "0").trim().toInt()
 val buildNumber = versionProps.getProperty("BUILD_NUMBER", "1").trim().toInt()
-val appVersionName = "$verMajor.$verMinor.$verPatch"
-val appVersionCode = verMajor * 10_000_000 + verMinor * 100_000 + verPatch * 1_000 + buildNumber
+val envVersionCode = System.getenv("BUILD_VERSION_CODE")?.trim()?.toIntOrNull()
+val envVersionName = System.getenv("BUILD_VERSION_NAME")?.trim()?.takeIf { it.isNotEmpty() }
+val appVersionCode = envVersionCode
+  ?: (verMajor * 10_000_000 + verMinor * 100_000 + verPatch * 1_000 + buildNumber)
+val appVersionName = envVersionName
+  ?: if (envVersionCode != null) "1.0.$envVersionCode" else "$verMajor.$verMinor.$verPatch"
 
 android {
   namespace = "com.example"

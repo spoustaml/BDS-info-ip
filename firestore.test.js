@@ -510,7 +510,19 @@ test("Shared BDS portal collections: nastaveni read-only and predavaci_protokoly
       nazev: "Protokol o předání přístupového čipu",
       hlavickaOrganizace: "BD Svornost",
     });
+    await db.collection("nastaveni").doc("infocip_verze").set({
+      versionCode: 42,
+      versionName: "1.0.42",
+      apkUrl: "https://bds-infocip-dl.web.app/bds-infocip.apk",
+    });
   });
+
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  await assertSucceeds(unauthDb.collection("nastaveni").doc("infocip_verze").get());
+  await assertFails(unauthDb.collection("nastaveni").doc("predavaci_formular").get());
+  await assertFails(
+    unauthDb.collection("nastaveni").doc("infocip_verze").update({ versionCode: 999 })
+  );
 
   const aliceDb = testEnv.authenticatedContext(ALICE_UID, {
     email: "alice@example.com",
@@ -518,8 +530,12 @@ test("Shared BDS portal collections: nastaveni read-only and predavaci_protokoly
   }).firestore();
 
   await assertSucceeds(aliceDb.collection("nastaveni").doc("predavaci_formular").get());
+  await assertSucceeds(aliceDb.collection("nastaveni").doc("infocip_verze").get());
   await assertFails(
     aliceDb.collection("nastaveni").doc("predavaci_formular").update({ nazev: "Hacked" })
+  );
+  await assertFails(
+    aliceDb.collection("nastaveni").doc("infocip_verze").update({ versionCode: 999 })
   );
 
   await assertSucceeds(

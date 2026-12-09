@@ -211,6 +211,18 @@
         "datumOdeslani": { "type": "string", "format": "date-time" }
       },
       "required": ["nazevProtokolu", "bytId", "predaneCipy", "typUkonu", "odeslanoZ", "datumOdeslani"]
+    },
+    "InfocipVerze": {
+      "title": "InfocipVerze",
+      "description": "Informace o nejnovější publikované verzi Android aplikace BDS INFO čip (nastaveni/infocip_verze).",
+      "type": "object",
+      "properties": {
+        "versionCode": { "type": "number" },
+        "versionName": { "type": "string" },
+        "apkUrl": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["versionCode", "versionName", "apkUrl"]
     }
   },
   "firestore": {
@@ -236,7 +248,7 @@
     },
     "/nastaveni/{configDocId}": {
       "schema": { "$ref": "#/entities/PredavaciFormularTemplate" },
-      "description": "Sdílená nastavení a šablona formuláře (predavaci_formular) v databázi BDS portál."
+      "description": "Sdílená nastavení, šablona formuláře (predavaci_formular) a verze mobilní aplikace (infocip_verze) v databázi BDS portál."
     },
     "/predavaci_protokoly/{protokolId}": {
       "schema": { "$ref": "#/entities/PredavaciProtokol" },

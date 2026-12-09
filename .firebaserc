@@ -1,0 +1,14 @@
+{
+  "projects": {
+    "default": "bds-portal-b2278"
+  },
+  "targets": {
+    "bds-portal-b2278": {
+      "hosting": {
+        "bds-infocip-dl": [
+          "bds-infocip-dl"
+        ]
+      }
+    }
+  }
+}

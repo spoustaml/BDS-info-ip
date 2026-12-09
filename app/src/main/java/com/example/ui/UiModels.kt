@@ -163,5 +163,6 @@ data class MainUiState(
     val handoverDraft: HandoverProtocolDraft? = null,
     val handoverPreview: HandoverPreviewPayload? = null,
     val pendingImport: ParsedTable? = null,
+    val availableUpdate: com.example.data.firebase.InfocipVerzeDocument? = null,
     val isBusy: Boolean = false
 )

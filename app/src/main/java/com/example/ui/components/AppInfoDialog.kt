@@ -133,11 +133,12 @@ fun AppInfoDialog(
                                 )
                             }
                             Text(
-                                text = BuildConfig.VERSION_NAME,
+                                text = "Verze: ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontFamily = JetBrainsMonoFontFamily,
                                 fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onSurface
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.testTag("app_info_version_value")
                             )
                         }
 

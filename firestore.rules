@@ -394,7 +394,8 @@ service cloud.firestore {
     }
 
     match /nastaveni/{configDocId} {
-      allow get, list: if isSignedIn();
+      allow get: if isSignedIn() || configDocId == 'infocip_verze';
+      allow list: if isSignedIn();
       allow write: if false;
     }
 
