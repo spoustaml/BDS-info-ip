@@ -1,4 +1,4 @@
-name: Android Release APK & Firebase Hosting Deploy
+name: Android Release APK & GitHub Releases Deploy
 
 on:
   push:
@@ -8,7 +8,7 @@ on:
 
 jobs:
   build-and-deploy:
-    name: Build Signed APK, Deploy to Hosting & Update Firestore
+    name: Build Signed APK, Publish to GitHub Releases & Update Firestore
     runs-on: ubuntu-latest
 
     steps:
@@ -73,103 +73,24 @@ jobs:
         run: |
           chmod +x ./gradlew
           ./gradlew assembleRelease --no-daemon
+          cp app/build/outputs/apk/release/app-release.apk bds-infocip.apk
 
-      - name: Prepare Firebase Hosting distribution (hosting-dist)
-        env:
-          VERSION_CODE: ${{ github.run_number }}
-          VERSION_NAME: 1.0.${{ github.run_number }}
-        run: |
-          mkdir -p hosting-dist
-          cp app/build/outputs/apk/release/app-release.apk hosting-dist/bds-infocip.apk
-          cat <<EOF > hosting-dist/index.html
-          <!DOCTYPE html>
-          <html lang="cs">
-          <head>
-            <meta charset="UTF-8" />
-            <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-            <title>BDS - Info čip | Stažení mobilní aplikace</title>
-            <style>
-              body {
-                font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-                background: #f1f5f9;
-                color: #0f172a;
-                display: flex;
-                align-items: center;
-                justify-content: center;
-                min-height: 100vh;
-                margin: 0;
-                padding: 16px;
-              }
-              .card {
-                background: #ffffff;
-                border-radius: 16px;
-                padding: 32px;
-                max-width: 440px;
-                width: 100%;
-                box-shadow: 0 10px 25px rgba(15, 23, 42, 0.08);
-                text-align: center;
-              }
-              h1 {
-                margin: 0 0 8px;
-                color: #0f294a;
-                font-size: 24px;
-              }
-              .version {
-                display: inline-block;
-                background: #e0f2fe;
-                color: #0369a1;
-                font-weight: 600;
-                padding: 4px 12px;
-                border-radius: 999px;
-                font-size: 14px;
-                margin-bottom: 20px;
-              }
-              p {
-                color: #475569;
-                line-height: 1.5;
-                margin-bottom: 24px;
-              }
-              .btn {
-                display: inline-block;
-                background: #0f294a;
-                color: #ffffff;
-                text-decoration: none;
-                font-weight: 700;
-                padding: 14px 28px;
-                border-radius: 10px;
-                font-size: 16px;
-              }
-              .btn:hover {
-                background: #1e3a8a;
-              }
-            </style>
-          </head>
-          <body>
-            <div class="card">
-              <h1>BDS - Info čip</h1>
-              <div class="version">Verze v${VERSION_NAME} (build #${VERSION_CODE})</div>
-              <p>Oficiální mobilní aplikace pro správu a NFC kontrolu přístupových čipů BDS portálu.</p>
-              <a class="btn" href="/bds-infocip.apk" download="bds-infocip.apk">Stáhnout APK balíček</a>
-            </div>
-          </body>
-          </html>
-          EOF
-
-      - name: Deploy APK to Firebase Hosting (bds-infocip-dl)
-        uses: FirebaseExtended/action-hosting-deploy@v0
+      - name: Publish APK to spoustaml/bds-infocip-dist GitHub Release (latest)
+        uses: softprops/action-gh-release@v2
         with:
-          repoToken: ${{ secrets.GITHUB_TOKEN }}
-          firebaseServiceAccount: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_BDS_PORTAL_B2278 }}
-          channelId: live
-          projectId: bds-portal-b2278
-          target: bds-infocip-dl
+          repository: spoustaml/bds-infocip-dist
+          tag_name: latest
+          name: "BDS INFO čip v1.0.${{ github.run_number }} (build #${{ github.run_number }})"
+          files: bds-infocip.apk
+          token: ${{ secrets.RELEASE_TOKEN }}
+          make_latest: true
 
       - name: Write latest version info to Cloud Firestore (nastaveni/infocip_verze)
         env:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_BDS_PORTAL_B2278 }}
           VERSION_CODE: ${{ github.run_number }}
           VERSION_NAME: 1.0.${{ github.run_number }}
-          APK_URL: https://bds-infocip-dl.web.app/bds-infocip.apk
+          APK_URL: https://github.com/spoustaml/bds-infocip-dist/releases/latest/download/bds-infocip.apk
           FIRESTORE_DATABASE_ID: ai-studio-bdsportl-4a9a5079-083b-41be-b8b4-ebf5ceeae750
         run: |
           npm init -y >/dev/null 2>&1
@@ -206,7 +127,7 @@ jobs:
               },
               { merge: true }
             );
-            console.log(`Updated nastaveni/infocip_verze in database ${databaseId}: v${versionName} (${versionCode})`);
+            console.log(`Updated nastaveni/infocip_verze in database ${databaseId}: v${versionName} (${versionCode}) -> ${apkUrl}`);
           }
 
           updateVersionDoc().catch((err) => {

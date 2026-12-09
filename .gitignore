@@ -18,6 +18,6 @@ local.properties
 debug.keystore
 app/release.jks
 my-upload-key.jks
-hosting-dist/
+bds-infocip.apk
 *-debug.log
 

@@ -524,13 +524,16 @@ class BdsPortalModelsTest {
             mapOf(
                 "versionCode" to 25L,
                 "versionName" to "1.0.25",
-                "apkUrl" to "https://bds-infocip-dl.web.app/bds-infocip.apk",
+                "apkUrl" to "https://github.com/spoustaml/bds-infocip-dist/releases/latest/download/bds-infocip.apk",
                 "updatedAt" to ts
             )
         )
         assertEquals(25, doc.versionCode)
         assertEquals("1.0.25", doc.versionName)
-        assertEquals("https://bds-infocip-dl.web.app/bds-infocip.apk", doc.apkUrl)
+        assertEquals(
+            "https://github.com/spoustaml/bds-infocip-dist/releases/latest/download/bds-infocip.apk",
+            doc.apkUrl
+        )
         assertEquals(ts, doc.updatedAt)
         assertEquals(true, doc.isNewerThan(24))
         assertEquals(false, doc.isNewerThan(25))

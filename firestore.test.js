@@ -513,7 +513,7 @@ test("Shared BDS portal collections: nastaveni read-only and predavaci_protokoly
     await db.collection("nastaveni").doc("infocip_verze").set({
       versionCode: 42,
       versionName: "1.0.42",
-      apkUrl: "https://bds-infocip-dl.web.app/bds-infocip.apk",
+      apkUrl: "https://github.com/spoustaml/bds-infocip-dist/releases/latest/download/bds-infocip.apk",
     });
   });
 

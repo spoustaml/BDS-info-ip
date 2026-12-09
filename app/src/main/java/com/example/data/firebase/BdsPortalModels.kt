@@ -645,7 +645,7 @@ data class InfocipVerzeDocument(
         "Je k dispozici nová verze BDS INFO čip (v$versionName). Chcete ji nyní stáhnout a nainstalovat?"
 
     companion object {
-        const val DEFAULT_APK_URL = "https://bds-infocip-dl.web.app/bds-infocip.apk"
+        const val DEFAULT_APK_URL = "https://github.com/spoustaml/bds-infocip-dist/releases/latest/download/bds-infocip.apk"
         const val DIALOG_TITLE = "Dostupná aktualizace aplikace"
 
         fun fromMap(data: Map<String, Any?>): InfocipVerzeDocument {
