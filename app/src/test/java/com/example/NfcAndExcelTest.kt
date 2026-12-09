@@ -125,4 +125,34 @@ class NfcAndExcelTest {
             )
         )
     }
+
+    @Test
+    fun `NfcScanDeduplicator suppresses duplicate reads of the same chip within cooldown or while popup is open`() {
+        var now = 1_000L
+        val deduplicator = com.example.domain.NfcScanDeduplicator(
+            cooldownMs = 2_500L,
+            clockMs = { now }
+        )
+        val chipA = NfcUidCalculator.parseHexUid("32:EC:93:CD")!!
+        val chipB = NfcUidCalculator.parseHexUid("2A:00:05:AA")!!
+
+        // First scan of chip A is accepted
+        assertTrue(deduplicator.shouldProcessScan(chipA, isSameChipPopupOpen = false))
+
+        // Immediate second bounce 300ms later is suppressed
+        now = 1_300L
+        assertTrue(!deduplicator.shouldProcessScan(chipA, isSameChipPopupOpen = false))
+
+        // A different chip B is accepted immediately even within cooldown
+        now = 1_500L
+        assertTrue(deduplicator.shouldProcessScan(chipB, isSameChipPopupOpen = false))
+
+        // While chip B's popup remains open, even after cooldown it will not re-log duplicate scans
+        now = 5_000L
+        assertTrue(!deduplicator.shouldProcessScan(chipB, isSameChipPopupOpen = true))
+
+        // Once popup is closed and cooldown has elapsed, chip B can be scanned again
+        now = 8_000L
+        assertTrue(deduplicator.shouldProcessScan(chipB, isSameChipPopupOpen = false))
+    }
 }

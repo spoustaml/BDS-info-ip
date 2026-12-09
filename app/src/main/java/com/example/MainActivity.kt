@@ -279,8 +279,11 @@ class MainActivity : FragmentActivity() {
                         NfcAdapter.FLAG_READER_NFC_F or
                         NfcAdapter.FLAG_READER_NFC_V or
                         NfcAdapter.FLAG_READER_NFC_BARCODE
+                    val readerExtras = Bundle().apply {
+                        putInt(NfcAdapter.EXTRA_READER_PRESENCE_CHECK_DELAY, 2000)
+                    }
                     runCatching {
-                        adapter.enableReaderMode(this, readerCallback, flags, null)
+                        adapter.enableReaderMode(this, readerCallback, flags, readerExtras)
                     }
                 } else {
                     runCatching { adapter.disableReaderMode(this) }
@@ -303,6 +306,9 @@ class MainActivity : FragmentActivity() {
                 intent.getParcelableExtra(NfcAdapter.EXTRA_TAG)
             }
             val uidBytes = tag?.id ?: intent.getByteArrayExtra(NfcAdapter.EXTRA_ID)
+            intent.action = null
+            intent.removeExtra(NfcAdapter.EXTRA_TAG)
+            intent.removeExtra(NfcAdapter.EXTRA_ID)
             if (uidBytes != null && uidBytes.isNotEmpty()) {
                 viewModel.onNfcTagScanned(uidBytes)
             }

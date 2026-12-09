@@ -40,7 +40,19 @@ jobs:
             echo "$GOOGLE_SERVICES_JSON_BASE64" | base64 --decode > app/google-services.json
           fi
 
-          if [ -n "${KEYSTORE_BASE64:-}" ]; then
+          if [ -f "debug.keystore.base64" ] && [ -z "${USE_CUSTOM_KEYSTORE:-}" ]; then
+            base64 --decode debug.keystore.base64 > app/release.jks
+            keytool -changealias \
+              -keystore app/release.jks \
+              -storepass "android" \
+              -keypass "android" \
+              -alias "androiddebugkey" \
+              -destalias "upload" || true
+            echo "STORE_PASSWORD=android" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=android" >> "$GITHUB_ENV"
+            echo "KEYSTORE_PASSWORD=android" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=upload" >> "$GITHUB_ENV"
+          elif [ -n "${KEYSTORE_BASE64:-}" ]; then
             echo "$KEYSTORE_BASE64" | base64 --decode > app/release.jks
             SRC_ALIAS="${KEY_ALIAS:-upload}"
             if [ "$SRC_ALIAS" != "upload" ]; then
@@ -51,14 +63,10 @@ jobs:
                 -alias "$SRC_ALIAS" \
                 -destalias "upload" || true
             fi
-          elif [ -f "debug.keystore.base64" ]; then
-            base64 --decode debug.keystore.base64 > app/release.jks
-            keytool -changealias \
-              -keystore app/release.jks \
-              -storepass "android" \
-              -keypass "android" \
-              -alias "androiddebugkey" \
-              -destalias "upload" || true
+            echo "STORE_PASSWORD=${KEYSTORE_PASSWORD}" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=${KEY_PASSWORD}" >> "$GITHUB_ENV"
+            echo "KEYSTORE_PASSWORD=${KEYSTORE_PASSWORD}" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=upload" >> "$GITHUB_ENV"
           fi
 
       - name: Build Signed Release APK
@@ -66,10 +74,6 @@ jobs:
           BUILD_VERSION_CODE: ${{ github.run_number }}
           BUILD_VERSION_NAME: 1.0.${{ github.run_number }}
           KEYSTORE_PATH: ${{ github.workspace }}/app/release.jks
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD || 'android' }}
-          STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD || 'android' }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS || 'upload' }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || 'android' }}
         run: |
           chmod +x ./gradlew
           ./gradlew assembleRelease --no-daemon

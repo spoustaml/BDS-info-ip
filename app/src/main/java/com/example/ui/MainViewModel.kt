@@ -46,6 +46,7 @@ import com.example.data.local.ChipRepository
 import com.example.data.local.ScanHistoryEntity
 import com.example.domain.HandoverProtocolFormatter
 import com.example.domain.NfcCalculationResult
+import com.example.domain.NfcScanDeduplicator
 import com.example.domain.NfcUidCalculator
 import com.example.security.AuthManager
 import com.example.security.SecuritySettings
@@ -133,6 +134,7 @@ class MainViewModel(
     private val pendingImportFlow = MutableStateFlow<ParsedTable?>(null)
     private val isBusyFlow = MutableStateFlow(false)
     private val portalReconnectNonce = MutableStateFlow(0)
+    private val nfcScanDeduplicator = NfcScanDeduplicator()
     private val remoteVersionFlow = MutableStateFlow<InfocipVerzeDocument?>(null)
     private val dismissedUpdateVersionCodeFlow = MutableStateFlow<Int?>(null)
 
@@ -1161,6 +1163,7 @@ class MainViewModel(
 
     fun dismissScanPopup() {
         activeScanMetaFlow.value = null
+        nfcScanDeduplicator.resetCooldownTimer()
     }
 
     fun openChipDetail(kartaCislo: String, source: String = ScanHistoryEntity.SOURCE_MANUAL, timestamp: Long = System.currentTimeMillis()) {
@@ -1341,6 +1344,13 @@ class MainViewModel(
 
     fun onNfcTagScanned(uidBytes: ByteArray) {
         if (!authStateFlow.value.isAuthenticated) return
+        val activeMeta = activeScanMetaFlow.value
+        val incomingHex = uidBytes.joinToString(":") { "%02X".format(it.toInt() and 0xFF) }
+        val isSameChipPopupOpen = activeMeta != null &&
+            activeMeta.calculation?.rawHexColon == incomingHex
+        if (!nfcScanDeduplicator.shouldProcessScan(uidBytes, isSameChipPopupOpen = isSameChipPopupOpen)) {
+            return
+        }
         val todayKey = currentDateKey()
         val prefsCount = authManager.getTodayNfcScanCount(todayKey)
         if (prefsTodayNfcCountFlow.value != prefsCount) {

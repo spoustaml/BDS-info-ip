@@ -90,3 +90,44 @@ object NfcUidCalculator {
         }
     }
 }
+
+/**
+ * Prevents duplicate NFC reads when the same chip stays near the antenna, bounces during tap,
+ * or triggers both Android's ReaderMode callback and an NFC discovery Intent.
+ */
+class NfcScanDeduplicator(
+    private val cooldownMs: Long = DEFAULT_COOLDOWN_MS,
+    private val clockMs: () -> Long = { System.currentTimeMillis() }
+) {
+    private var lastUidKey: String? = null
+    private var lastAcceptedAtMs: Long = 0L
+
+    @Synchronized
+    fun shouldProcessScan(uidBytes: ByteArray, isSameChipPopupOpen: Boolean = false): Boolean {
+        if (uidBytes.isEmpty()) return false
+        val uidKey = uidBytes.joinToString(":") { "%02X".format(it.toInt() and 0xFF) }
+        val now = clockMs()
+
+        if (isSameChipPopupOpen && uidKey == lastUidKey) {
+            lastAcceptedAtMs = now
+            return false
+        }
+
+        if (uidKey == lastUidKey && (now - lastAcceptedAtMs) in 0 until cooldownMs) {
+            return false
+        }
+
+        lastUidKey = uidKey
+        lastAcceptedAtMs = now
+        return true
+    }
+
+    @Synchronized
+    fun resetCooldownTimer() {
+        lastAcceptedAtMs = clockMs()
+    }
+
+    companion object {
+        const val DEFAULT_COOLDOWN_MS = 2_500L
+    }
+}
