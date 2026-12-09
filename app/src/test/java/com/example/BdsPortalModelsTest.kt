@@ -1,0 +1,519 @@
+package com.example
+
+import com.example.data.firebase.CipDocument
+import com.example.data.firebase.CipKategorie
+import com.example.data.firebase.ObyvatelDocument
+import com.example.data.firebase.normalizeKartaCislo
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Test
+
+class BdsPortalModelsTest {
+
+    @Test
+    fun `normalizeKartaCislo strips spaces and leading zeros`() {
+        assertEquals("24853086", normalizeKartaCislo("24853086"))
+        assertEquals("24853086", normalizeKartaCislo(" 0024853086 "))
+        assertEquals("24605998", normalizeKartaCislo("0 24 605 998"))
+        assertEquals("0", normalizeKartaCislo("0000"))
+        assertEquals("", normalizeKartaCislo("   "))
+        assertEquals("", normalizeKartaCislo("AB:CD"))
+    }
+
+    @Test
+    fun `CipDocument toFullMap preserves null bytId and required fields`() {
+        val chip = CipDocument(
+            kartaCislo = "24853086",
+            systemId = 12L,
+            bytId = "857-BYT-21",
+            cp = "857",
+            puvodniOznaceni = "BYT 21",
+            kategorie = CipKategorie.BYT.rawValue,
+            aktivni = true,
+            platnostOd = "2026-01-01",
+            platnostDo = "",
+            poznamka = "Hlavní čip",
+            revizeNutna = false
+        )
+        val map = chip.toFullMap()
+        assertEquals("24853086", map["kartaCislo"])
+        assertEquals(12L, map["systemId"])
+        assertEquals("857-BYT-21", map["bytId"])
+        assertEquals("857", map["cp"])
+        assertEquals("byt", map["kategorie"])
+        assertEquals(true, map["aktivni"])
+        assertEquals(com.google.firebase.firestore.FieldValue.serverTimestamp(), map["updatedAt"])
+
+        val reserve = chip.copy(bytId = "  ", kategorie = CipKategorie.REZERVA.rawValue)
+        assertNull(reserve.toFullMap()["bytId"])
+        assertEquals(CipKategorie.REZERVA, reserve.resolvedKategorie)
+    }
+
+    @Test
+    fun `ObyvatelDocument deduplicates phones and formats cpAndProstorLabel`() {
+        val ob = ObyvatelDocument(
+            bytId = "857-BYT-21",
+            cp = "857",
+            prostor = "Byt 21",
+            typProstoru = "byt",
+            cisloProstoru = 21,
+            uzivatel = "Jan Novák",
+            vztah = "družstevník",
+            podlazi = 3,
+            telefon = "+420 777 111 222",
+            dalsiTelefony = listOf("+420 777 111 222", "+420 602 333 444", "  "),
+            email = "jan@novak.cz",
+            pocetOsob = 2
+        )
+
+        assertEquals("Vchod 857 • Byt 21", ob.cpAndProstorLabel)
+        assertEquals(listOf("+420 777 111 222", "+420 602 333 444"), ob.allPhones)
+    }
+
+    @Test
+    fun `fromMap safely coerces numeric cp kartaCislo and Timestamp fields`() {
+        val ts = com.google.firebase.Timestamp(1767225600L, 0)
+        val cip = CipDocument.fromMap(
+            docId = "24853086",
+            data = mapOf(
+                "kartaCislo" to 24853086L,
+                "systemId" to "15",
+                "cp" to 857L,
+                "aktivni" to 1L,
+                "platnostOd" to ts,
+                "revizeNutna" to "false",
+                "updatedAt" to ts
+            )
+        )
+        assertEquals("24853086", cip.kartaCislo)
+        assertEquals(15L, cip.systemId)
+        assertEquals("857", cip.cp)
+        assertEquals(true, cip.aktivni)
+        assertEquals("2026-01-01", cip.platnostOd)
+        assertEquals(false, cip.revizeNutna)
+        assertEquals(ts, cip.updatedAt)
+
+        val cipInvalidTimestamp = CipDocument.fromMap(
+            docId = "24853086",
+            data = mapOf("updatedAt" to "2026-12-02T10:00:00Z")
+        )
+        assertNull(cipInvalidTimestamp.updatedAt)
+
+        val ob = ObyvatelDocument.fromMap(
+            docId = "857-BYT-21",
+            data = mapOf(
+                "cp" to 857.0,
+                "prostor" to "Byt 21",
+                "cisloProstoru" to "21",
+                "telefon" to 777111222L,
+                "dalsiTelefony" to "602333444, 777111222"
+            )
+        )
+        assertEquals("857-BYT-21", ob.bytId)
+        assertEquals("857", ob.cp)
+        assertEquals(21, ob.cisloProstoru)
+        assertEquals("777111222", ob.telefon)
+        assertEquals(listOf("777111222", "602333444"), ob.allPhones)
+    }
+
+    @Test
+    fun `PortalDatabaseUiState points to shared BDS portal database`() {
+        val state = com.example.data.firebase.PortalDatabaseUiState()
+        assertEquals("bds-portal-b2278", state.projectId)
+        assertEquals(
+            "ai-studio-bdsportl-4a9a5079-083b-41be-b8b4-ebf5ceeae750",
+            state.databaseName
+        )
+    }
+
+    @Test
+    fun `PredavaciFormularTemplate parses vzhled, poleFormulare, and replaces email subject placeholders`() {
+        val template = com.example.data.firebase.PredavaciFormularTemplate.fromMap(
+            mapOf(
+                "nazev" to "Protokol o předání čipu SA",
+                "hlavickaOrganizace" to "Bytové družstvo Svornost",
+                "textProhlaseni" to "Potvrzuji převzetí.",
+                "predmetEmailu" to "Protokol {cp} / {prostor} - {uzivatel}",
+                "kopieEmail" to "spravce@bds.cz",
+                "poleFormulare" to listOf(
+                    mapOf("key" to "uzivatel", "nazev" to "Nájemce", "poradi" to 1),
+                    mapOf("key" to "prostor", "nazev" to "Jednotka", "poradi" to 2)
+                ),
+                "vzhled" to mapOf(
+                    "logoBase64" to "data:image/png;base64,AAAA",
+                    "logoSirkaPx" to 180L,
+                    "zarovnaniLoga" to "center",
+                    "primarniBarva" to "#123456",
+                    "akcentBarva" to "abcdef"
+                )
+            )
+        )
+
+        assertEquals("Protokol o předání čipu SA", template.nazev)
+        assertEquals("Bytové družstvo Svornost", template.hlavickaOrganizace)
+        assertEquals("spravce@bds.cz", template.kopieEmail)
+        assertEquals(true, template.vzhled.isLogoCentered)
+        assertEquals(180, template.vzhled.logoSirkaPx)
+        assertEquals("#123456", template.vzhled.primarniBarva)
+        assertEquals("#ABCDEF", template.vzhled.akcentBarva)
+        assertEquals("Nájemce", template.labelForField("uzivatel", "Fallback"))
+        assertEquals(
+            "Protokol 857 / Byt 21 - Jan Novák",
+            template.formatEmailSubject(prostor = "Byt 21", uzivatel = "Jan Novák", cp = "857")
+        )
+    }
+
+    @Test
+    fun `PredavaciProtokolRecord serializes exact Firestore fields and builds HTML preview`() {
+        val record = com.example.data.firebase.PredavaciProtokolRecord(
+            nazevProtokolu = "Protokol o předání přístupového čipu",
+            bytId = "857-BYT-21",
+            cp = "857",
+            prostor = "Byt 21",
+            uzivatel = "Jan Novák",
+            emailPrijemce = "jan@novak.cz",
+            predaneCipy = listOf("24853086", "24605998"),
+            typUkonu = "predani",
+            poznamka = "Předány 2 ks čipů",
+            odeslanoZ = "BDS INFO čip"
+        )
+
+        val map = record.toFirestoreCreateMap()
+        assertEquals("Protokol o předání přístupového čipu", map["nazevProtokolu"])
+        assertEquals("857-BYT-21", map["bytId"])
+        assertEquals(listOf("24853086", "24605998"), map["predaneCipy"])
+        assertEquals("predani", map["typUkonu"])
+        assertEquals("BDS INFO čip", map["odeslanoZ"])
+        assertEquals(com.google.firebase.firestore.FieldValue.serverTimestamp(), map["datumOdeslani"])
+
+        val template = com.example.data.firebase.PredavaciFormularTemplate(
+            hlavickaOrganizace = "BD <Test>",
+            vzhled = com.example.data.firebase.PredavaciFormularVzhled(
+                logoBase64 = "data:image/png;base64,iVBORw0KGgo=",
+                logoSirkaPx = 150,
+                zarovnaniLoga = "center",
+                primarniBarva = "#0F294A",
+                akcentBarva = "#1D4ED8"
+            )
+        )
+        val html = com.example.domain.HandoverProtocolFormatter.buildHtmlDocument(
+            record = record,
+            template = template,
+            chipsById = emptyMap()
+        )
+        assert(html.contains("24853086"))
+        assert(html.contains("24605998"))
+        assert(html.contains("BD &lt;Test&gt;"))
+        assert(html.contains("width:150px"))
+        assert(html.contains("#0F294A"))
+    }
+
+    @Test
+    fun `buildDeactivateChipUpdates sets aktivni false and puvodniOznaceni deaktivovan with updatedAt`() {
+        val updates = com.example.data.firebase.buildDeactivateChipUpdates()
+        assertEquals(false, updates["aktivni"])
+        assertEquals("deaktivován", updates["puvodniOznaceni"])
+        assertEquals(com.google.firebase.firestore.FieldValue.serverTimestamp(), updates["updatedAt"])
+        assertEquals(false, updates.containsKey("bytId"))
+        assertEquals(false, updates.containsKey("cp"))
+    }
+
+    @Test
+    fun `buildActivateChipUpdates restores puvodniOznaceni from deaktivovan to apartment designation with updatedAt`() {
+        val ob = ObyvatelDocument(
+            bytId = "857-BYT-21",
+            cp = "857",
+            prostor = "Byt 21"
+        )
+        val restoredUpdates = com.example.data.firebase.buildActivateChipUpdates(
+            currentDesignation = "deaktivován",
+            obyvatel = ob,
+            bytId = "857-BYT-21"
+        )
+        assertEquals(true, restoredUpdates["aktivni"])
+        assertEquals("BYT 21", restoredUpdates["puvodniOznaceni"])
+        assertEquals(com.google.firebase.firestore.FieldValue.serverTimestamp(), restoredUpdates["updatedAt"])
+
+        val fallbackFromBytId = com.example.data.firebase.buildActivateChipUpdates(
+            currentDesignation = "deaktivovan",
+            obyvatel = null,
+            bytId = "857-BYT-21"
+        )
+        assertEquals(true, fallbackFromBytId["aktivni"])
+        assertEquals("BYT 21", fallbackFromBytId["puvodniOznaceni"])
+        assertEquals(com.google.firebase.firestore.FieldValue.serverTimestamp(), fallbackFromBytId["updatedAt"])
+
+        val customPreserved = com.example.data.firebase.buildActivateChipUpdates(
+            currentDesignation = "ÚKLID",
+            obyvatel = ob,
+            bytId = "857-BYT-21"
+        )
+        assertEquals(true, customPreserved["aktivni"])
+        assertEquals(com.google.firebase.firestore.FieldValue.serverTimestamp(), customPreserved["updatedAt"])
+        assertEquals(false, customPreserved.containsKey("puvodniOznaceni"))
+    }
+
+    @Test
+    fun `HandoverProtocolFormatter renders DEAKTIVOVÁN for inactive chips`() {
+        val chip = CipDocument(
+            kartaCislo = "24853086",
+            bytId = "857-BYT-21",
+            cp = "857",
+            puvodniOznaceni = "deaktivován",
+            aktivni = false
+        )
+        val record = com.example.data.firebase.PredavaciProtokolRecord(
+            bytId = "857-BYT-21",
+            cp = "857",
+            prostor = "Byt 21",
+            uzivatel = "Jan Novák",
+            predaneCipy = listOf("24853086")
+        )
+        val html = com.example.domain.HandoverProtocolFormatter.buildHtmlDocument(
+            record = record,
+            template = com.example.data.firebase.PredavaciFormularTemplate(),
+            chipsById = mapOf("24853086" to chip)
+        )
+        assert(html.contains("DEAKTIVOVÁN"))
+        assert(html.contains("deaktivován"))
+    }
+
+    @Test
+    fun `HandoverProtocolFormatter generates A4 print layout with repeating thead and non-splitting signatures`() {
+        val chips = (1..9).map { idx ->
+            "2485308$idx"
+        }
+        val chipsById = chips.associateWith { id ->
+            CipDocument(
+                kartaCislo = id,
+                bytId = "857-BYT-21",
+                cp = "857",
+                puvodniOznaceni = "BYT 21",
+                kategorie = "byt",
+                aktivni = true
+            )
+        }
+        val record = com.example.data.firebase.PredavaciProtokolRecord(
+            nazevProtokolu = "Protokol o předání přístupového čipu",
+            bytId = "857-BYT-21",
+            cp = "857",
+            prostor = "Byt 21",
+            uzivatel = "Jan Novák",
+            predaneCipy = chips
+        )
+        val template = com.example.data.firebase.PredavaciFormularTemplate(
+            textProhlaseni = "Potvrzuji převzetí uvedených čipů.",
+            vzhled = com.example.data.firebase.PredavaciFormularVzhled(
+                logoBase64 = "data:image/png;base64,iVBORw0KGgo=",
+                logoSirkaPx = 150
+            )
+        )
+
+        val html = com.example.domain.HandoverProtocolFormatter.buildHtmlDocument(
+            record = record,
+            template = template,
+            chipsById = chipsById
+        )
+
+        assert(html.contains("size: A4 portrait;"))
+        assert(html.contains("margin: 12mm;"))
+        assert(html.contains("counter(page)"))
+        assert(html.contains("counter(pages)"))
+        assert(html.contains("<table class=\"print-layout\">"))
+        assert(html.contains("display: table-header-group;"))
+        assert(html.contains("Vchod č.p. 857 • Byt 21 • Jan Novák"))
+        assert(html.contains("declaration-signatures-block"))
+        assert(html.contains("break-inside: avoid;"))
+        assert(html.contains("page-break-inside: avoid;"))
+
+        val blockStart = html.indexOf("<div class=\"declaration-signatures-block\">")
+        val declIndex = html.indexOf("Potvrzuji převzetí uvedených čipů.")
+        val sigIndex = html.indexOf("Předal / Správce")
+        assert(blockStart in 0 until declIndex)
+        assert(declIndex < sigIndex)
+    }
+
+    @Test
+    fun `FirestoreOfflineSupport configures unlimited PersistentCacheSettings`() {
+        val settings = com.example.data.firebase.FirestoreOfflineSupport.buildPersistentFirestoreSettings()
+        val cacheSettings = settings.cacheSettings
+        assert(cacheSettings is com.google.firebase.firestore.PersistentCacheSettings)
+        val persistent = cacheSettings as com.google.firebase.firestore.PersistentCacheSettings
+        assertEquals(
+            com.google.firebase.firestore.FirebaseFirestoreSettings.CACHE_SIZE_UNLIMITED,
+            persistent.sizeBytes
+        )
+    }
+
+    @Test
+    fun `PortalDatabaseUiState computes isOfflineMode and isOnlineAndSynced accurately`() {
+        val onlineFresh = com.example.data.firebase.PortalDatabaseUiState(
+            connectionStatus = com.example.data.firebase.PortalConnectionStatus.CONNECTED,
+            isDeviceOffline = false,
+            isFromCache = false,
+            hasPendingWrites = false
+        )
+        assertEquals(false, onlineFresh.isOfflineMode)
+        assertEquals(true, onlineFresh.isOnlineAndSynced)
+
+        val offlineFromNetwork = onlineFresh.copy(isDeviceOffline = true)
+        assertEquals(true, offlineFromNetwork.isOfflineMode)
+        assertEquals(false, offlineFromNetwork.isOnlineAndSynced)
+
+        val offlineFromCache = onlineFresh.copy(isFromCache = true)
+        assertEquals(true, offlineFromCache.isOfflineMode)
+        assertEquals(false, offlineFromCache.isOnlineAndSynced)
+
+        val pendingSyncOnline = onlineFresh.copy(hasPendingWrites = true)
+        assertEquals(false, pendingSyncOnline.isOfflineMode)
+        assertEquals(false, pendingSyncOnline.isOnlineAndSynced)
+    }
+
+    @Test
+    fun `resolveOptimisticWrite returns QUEUED_OFFLINE immediately when offline and COMMITTED when online`() =
+        kotlinx.coroutines.test.runTest {
+            var listenerAttached = false
+            val offlineOutcome = com.example.data.firebase.FirestoreOfflineSupport.resolveOptimisticWrite(
+                isOnline = false,
+                attachFailureListener = { listenerAttached = true },
+                awaitServerCommit = { error("Must not block waiting for server commit when offline") }
+            )
+            assertEquals(com.example.data.firebase.FirestoreWriteOutcome.QUEUED_OFFLINE, offlineOutcome)
+            assertEquals(true, offlineOutcome.isQueuedOffline)
+            assertEquals(true, listenerAttached)
+
+            val onlineOutcome = com.example.data.firebase.FirestoreOfflineSupport.resolveOptimisticWrite(
+                isOnline = true,
+                awaitServerCommit = { /* immediate server ACK */ }
+            )
+            assertEquals(com.example.data.firebase.FirestoreWriteOutcome.COMMITTED, onlineOutcome)
+            assertEquals(false, onlineOutcome.isQueuedOffline)
+
+            var timeoutListenerAttached = false
+            val stalledOutcome = com.example.data.firebase.FirestoreOfflineSupport.resolveOptimisticWrite(
+                isOnline = true,
+                attachFailureListener = { timeoutListenerAttached = true },
+                awaitServerCommit = { kotlinx.coroutines.delay(500L) },
+                serverAckTimeoutMs = 20L
+            )
+            assertEquals(com.example.data.firebase.FirestoreWriteOutcome.QUEUED_OFFLINE, stalledOutcome)
+            assertEquals(true, timeoutListenerAttached)
+        }
+
+    @Test
+    fun `HandoverProtocolFormatter escapes HTML and handles blank optional fields safely`() {
+        val record = com.example.data.firebase.PredavaciProtokolRecord(
+            nazevProtokolu = "<script>alert(1)</script>",
+            bytId = "",
+            cp = "",
+            prostor = "",
+            uzivatel = "Novák & Syn",
+            emailPrijemce = "",
+            predaneCipy = emptyList(),
+            typUkonu = "vraceni",
+            poznamka = "Poznámka <b>test</b>\nDruhý řádek",
+            odeslanoZ = "BDS INFO čip"
+        )
+        val html = com.example.domain.HandoverProtocolFormatter.buildHtmlDocument(
+            record = record,
+            template = com.example.data.firebase.PredavaciFormularTemplate(),
+            chipsById = emptyMap()
+        )
+        assert(!html.contains("<script>"))
+        assert(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"))
+        assert(html.contains("Novák &amp; Syn"))
+        assert(html.contains("Vrácení čipu"))
+        assert(html.contains("Poznámka &lt;b&gt;test&lt;/b&gt;<br/>Druhý řádek"))
+        assert(html.contains("Nebyly vybrány žádné čipy"))
+    }
+
+    @Test
+    fun `CipKategorie exposes all five BDS portal categories with exact Czech labels`() {
+        assertEquals("Bytový", CipKategorie.BYT.labelCs)
+        assertEquals("Nebytový", CipKategorie.NEBYT.labelCs)
+        assertEquals("Servis / UNI", CipKategorie.SERVIS.labelCs)
+        assertEquals("Rezerva", CipKategorie.REZERVA.labelCs)
+        assertEquals("Ostatní", CipKategorie.OSTATNI.labelCs)
+
+        assertEquals(CipKategorie.BYT, CipKategorie.fromRaw("byt"))
+        assertEquals(CipKategorie.NEBYT, CipKategorie.fromRaw("NEBYT"))
+        assertEquals(CipKategorie.SERVIS, CipKategorie.fromRaw("servis"))
+        assertEquals(CipKategorie.REZERVA, CipKategorie.fromRaw("rezerva"))
+        assertEquals(CipKategorie.OSTATNI, CipKategorie.fromRaw("ostatni"))
+    }
+
+    @Test
+    fun `buildChangeChipCategoryUpdates builds exact fields for rezerva, servis, byt, nebyt, and ostatni`() {
+        val baseCip = CipDocument(
+            kartaCislo = "24853086",
+            systemId = 42L,
+            bytId = "857-BYT-21",
+            cp = "857",
+            puvodniOznaceni = "BYT 21",
+            kategorie = CipKategorie.BYT.rawValue,
+            aktivni = true
+        )
+        val serverTs = com.google.firebase.firestore.FieldValue.serverTimestamp()
+
+        val rezerva = com.example.data.firebase.buildChangeChipCategoryUpdates(
+            cip = baseCip,
+            targetKategorie = CipKategorie.REZERVA
+        )
+        assertEquals("rezerva", rezerva["kategorie"])
+        assertNull(rezerva["bytId"])
+        assertEquals("857", rezerva["cp"])
+        assertEquals(false, rezerva["aktivni"])
+        assertEquals("42", rezerva["puvodniOznaceni"])
+        assertEquals(serverTs, rezerva["updatedAt"])
+
+        val rezervaNoSystemId = com.example.data.firebase.buildChangeChipCategoryUpdates(
+            cip = baseCip.copy(systemId = 0L),
+            targetKategorie = CipKategorie.REZERVA
+        )
+        assertEquals("", rezervaNoSystemId["puvodniOznaceni"])
+
+        val servis = com.example.data.firebase.buildChangeChipCategoryUpdates(
+            cip = baseCip,
+            targetKategorie = CipKategorie.SERVIS,
+            customDesignation = "  ÚKLID  "
+        )
+        assertEquals("servis", servis["kategorie"])
+        assertNull(servis["bytId"])
+        assertEquals("UNI", servis["cp"])
+        assertEquals(true, servis["aktivni"])
+        assertEquals("ÚKLID", servis["puvodniOznaceni"])
+        assertEquals(serverTs, servis["updatedAt"])
+
+        val resident = ObyvatelDocument(
+            bytId = "856-NEBYT-2",
+            cp = "856",
+            prostor = "Nebyt 2",
+            typProstoru = "nebyt"
+        )
+        val nebyt = com.example.data.firebase.buildChangeChipCategoryUpdates(
+            cip = baseCip.copy(bytId = null, cp = "UNI", aktivni = false),
+            targetKategorie = CipKategorie.NEBYT,
+            selectedObyvatel = resident
+        )
+        assertEquals("nebyt", nebyt["kategorie"])
+        assertEquals("856-NEBYT-2", nebyt["bytId"])
+        assertEquals("856", nebyt["cp"])
+        assertEquals(true, nebyt["aktivni"])
+        assertEquals("NEBYT 2", nebyt["puvodniOznaceni"])
+        assertEquals(serverTs, nebyt["updatedAt"])
+
+        val ostatni = com.example.data.firebase.buildChangeChipCategoryUpdates(
+            cip = baseCip,
+            targetKategorie = CipKategorie.OSTATNI,
+            customCp = "UNI",
+            customDesignation = "KOČÁRKÁRNA",
+            customAktivni = true
+        )
+        assertEquals("ostatni", ostatni["kategorie"])
+        assertNull(ostatni["bytId"])
+        assertEquals("UNI", ostatni["cp"])
+        assertEquals(true, ostatni["aktivni"])
+        assertEquals("KOČÁRKÁRNA", ostatni["puvodniOznaceni"])
+        assertEquals(serverTs, ostatni["updatedAt"])
+    }
+}

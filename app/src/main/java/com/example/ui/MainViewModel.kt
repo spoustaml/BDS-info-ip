@@ -1,0 +1,2063 @@
+package com.example.ui
+
+import android.app.Application
+import android.net.Uri
+import android.provider.OpenableColumns
+import android.util.Log
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.R
+import com.example.data.excel.ColumnAutoDetector
+import com.example.data.excel.ImportColumnMapping
+import com.example.data.excel.ParsedTable
+import com.example.data.excel.SpreadsheetCodec
+import com.example.data.firebase.AppServiceFeature
+import com.example.data.firebase.BdsPortalRepository
+import com.example.data.firebase.CipDocument
+import com.example.data.firebase.CipKategorie
+import com.example.data.firebase.FirebaseRegistrationRepository
+import com.example.data.firebase.FirestoreOfflineSupport
+import com.example.data.firebase.GlobalServicePolicy
+import com.example.data.firebase.HandoverActionType
+import com.example.data.firebase.NetworkConnectivityMonitor
+import com.example.data.firebase.ObyvatelDocument
+import com.example.data.firebase.PortalCollectionBatch
+import com.example.data.firebase.PortalConnectionStatus
+import com.example.data.firebase.PortalDatabaseUiState
+import com.example.data.firebase.PredavaciFormularTemplate
+import com.example.data.firebase.PredavaciProtokolRecord
+import com.example.data.firebase.ServiceAccessResolver
+import com.example.data.firebase.ServicePermissions
+import com.example.data.firebase.UserAccountStatus
+import com.example.data.firebase.UserRegistrationRecord
+import com.example.data.firebase.buildActivateChipUpdates
+import com.example.data.firebase.buildChangeChipCategoryUpdates
+import com.example.data.firebase.buildDeactivateChipUpdates
+import com.example.data.firebase.normalizeKartaCislo
+import com.example.data.local.AppDatabase
+import com.example.data.local.ChipEntity
+import com.example.data.local.ChipField
+import com.example.data.local.ChipRepository
+import com.example.data.local.ScanHistoryEntity
+import com.example.domain.HandoverProtocolFormatter
+import com.example.domain.NfcCalculationResult
+import com.example.domain.NfcUidCalculator
+import com.example.security.AuthManager
+import com.example.security.SecuritySettings
+import com.example.security.authStateFlow
+import com.google.firebase.Firebase
+import com.google.firebase.Timestamp
+import com.google.firebase.auth.FirebaseUser
+import com.google.firebase.auth.auth
+import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class MainViewModel(
+    application: Application,
+    private val firebaseRepository: FirebaseRegistrationRepository,
+    private val portalRepository: BdsPortalRepository
+) : AndroidViewModel(application) {
+
+    private val database = AppDatabase.getInstance(application)
+    private val repository = ChipRepository(database.chipDao(), database.scanHistoryDao())
+    private val authManager = AuthManager(application)
+    private val networkMonitor = NetworkConnectivityMonitor(application)
+    private val isDeviceOnlineFlow: StateFlow<Boolean> = networkMonitor.isOnline
+    private val queuedWritePendingFlow = MutableStateFlow(false)
+    private var pendingWritesMonitorJob: Job? = null
+
+    private val authStateFlow = MutableStateFlow(
+        AuthUiState(
+            isAccountConfigured = authManager.isAccountConfigured(),
+            isAuthenticated = false,
+            isGuestMode = true,
+            showRegistrationModal = false,
+            storedUsername = authManager.getStoredUsername().orEmpty(),
+            profile = authManager.getRegisteredProfile(),
+            securitySettings = authManager.getSettings()
+        )
+    )
+
+    private var failedLoginAttempts = 0
+    private var lockoutJob: Job? = null
+
+    private val nfcStatusFlow = MutableStateFlow(NfcHardwareStatus.UNSUPPORTED)
+    private val searchQueryFlow = MutableStateFlow("")
+    private val databaseViewModeFlow = MutableStateFlow(DatabaseViewMode.RESIDENTS)
+    private val cpFilterFlow = MutableStateFlow("Vše")
+    private val chipStatusFilterFlow = MutableStateFlow(ChipStatusFilter.ALL)
+    private val historyFilterFlow = MutableStateFlow(HistoryFilter.ALL)
+
+    private data class ActiveScanMeta(
+        val queriedId: String,
+        val calculation: NfcCalculationResult?,
+        val scanSource: String,
+        val timestamp: Long,
+        val lookupError: String? = null
+    )
+
+    private val activeScanMetaFlow = MutableStateFlow<ActiveScanMeta?>(null)
+    private val activeResidentBytIdFlow = MutableStateFlow<String?>(null)
+    private val handoverDraftFlow = MutableStateFlow<HandoverProtocolDraft?>(null)
+    private val handoverPreviewFlow = MutableStateFlow<HandoverPreviewPayload?>(null)
+    private val pendingImportFlow = MutableStateFlow<ParsedTable?>(null)
+    private val isBusyFlow = MutableStateFlow(false)
+    private val portalReconnectNonce = MutableStateFlow(0)
+
+    private val prefsTodayNfcCountFlow = MutableStateFlow(
+        authManager.getTodayNfcScanCount(currentDateKey())
+    )
+    private val effectiveTodayNfcCountFlow = combine(
+        repository.getTodayNfcScanCount(),
+        prefsTodayNfcCountFlow
+    ) { roomCount, prefsCount ->
+        maxOf(roomCount, prefsCount)
+    }
+
+    private val firebaseSubmittingFlow = MutableStateFlow(false)
+    private val firebaseErrorFlow = MutableStateFlow<String?>(null)
+    private val firebaseStatusFlow = MutableStateFlow<String?>(null)
+
+    private val _events = MutableSharedFlow<String>()
+    val events: SharedFlow<String> = _events.asSharedFlow()
+
+    private val _restrictedFeatureEvents = MutableSharedFlow<AppServiceFeature>()
+    val restrictedFeatureEvents: SharedFlow<AppServiceFeature> = _restrictedFeatureEvents.asSharedFlow()
+
+    private val firebaseUserFlow: StateFlow<FirebaseUser?> = Firebase.auth.authStateFlow()
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = Firebase.auth.currentUser
+        )
+
+    private val myRegistrationStream: StateFlow<FirebaseStreamState<UserRegistrationRecord?>> =
+        firebaseUserFlow
+            .flatMapLatest { user ->
+                val uid = user?.uid
+                if (uid.isNullOrBlank()) {
+                    flowOf<FirebaseStreamState<UserRegistrationRecord?>>(FirebaseStreamState.Success(null))
+                } else {
+                    firebaseRepository.observeMyRegistration(uid)
+                        .map<UserRegistrationRecord?, FirebaseStreamState<UserRegistrationRecord?>> {
+                            FirebaseStreamState.Success(it)
+                        }
+                        .catch { error ->
+                            val rootError = unwrapFirestoreException(error) ?: error
+                            if (rootError is CancellationException) throw rootError
+                            Log.w(TAG, "Chyba při načítání registrace uživatele", rootError)
+                            emit(
+                                FirebaseStreamState.Error(
+                                    rootError.localizedMessage ?: "Nepodařilo se načíst registraci."
+                                )
+                            )
+                        }
+                }
+            }
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.Eagerly,
+                initialValue = FirebaseStreamState.Success(null)
+            )
+
+    private val globalPolicyStream: StateFlow<GlobalServicePolicy> =
+        firebaseUserFlow
+            .flatMapLatest { user ->
+                if (user == null || user.uid.isBlank()) {
+                    flowOf(GlobalServicePolicy())
+                } else {
+                    firebaseRepository.observeGlobalServicePolicy()
+                        .catch { error ->
+                            val rootError = unwrapFirestoreException(error) ?: error
+                            if (rootError is CancellationException) throw rootError
+                            Log.w(TAG, "Chyba při načítání globální politiky služeb", rootError)
+                            emit(GlobalServicePolicy())
+                        }
+                }
+            }
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.Eagerly,
+                initialValue = GlobalServicePolicy()
+            )
+
+    private val isAdminFlow: StateFlow<Boolean> =
+        firebaseUserFlow
+            .flatMapLatest { user ->
+                val uid = user?.uid
+                if (uid.isNullOrBlank()) {
+                    flowOf(false)
+                } else {
+                    val isBootstrapped = user.isEmailVerified &&
+                        user.email.equals(
+                            FirebaseRegistrationRepository.BOOTSTRAPPED_ADMIN_EMAIL,
+                            ignoreCase = true
+                        )
+                    if (isBootstrapped) {
+                        flowOf(true)
+                    } else {
+                        firebaseRepository.observeIsAdminDoc(uid)
+                    }
+                }
+            }
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.Eagerly,
+                initialValue = false
+            )
+
+    private val adminRegistrationsStream: StateFlow<FirebaseStreamState<List<UserRegistrationRecord>>> =
+        combine(firebaseUserFlow, isAdminFlow) { user, isAdmin -> user to isAdmin }
+            .flatMapLatest { (user, isAdmin) ->
+                val uid = user?.uid
+                if (uid.isNullOrBlank() || !isAdmin) {
+                    flowOf<FirebaseStreamState<List<UserRegistrationRecord>>>(
+                        FirebaseStreamState.Success(emptyList())
+                    )
+                } else {
+                    firebaseRepository.observeAllRegistrations(uid)
+                        .map<List<UserRegistrationRecord>, FirebaseStreamState<List<UserRegistrationRecord>>> {
+                            FirebaseStreamState.Success(it)
+                        }
+                        .catch { error ->
+                            val rootError = unwrapFirestoreException(error) ?: error
+                            if (rootError is CancellationException) throw rootError
+                            Log.w(TAG, "Chyba při načítání seznamu registrovaných uživatelů", rootError)
+                            emit(
+                                FirebaseStreamState.Error(
+                                    rootError.localizedMessage ?: "Nepodařilo se načíst seznam uživatelů."
+                                )
+                            )
+                        }
+                }
+            }
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(5000L),
+                initialValue = FirebaseStreamState.Success(emptyList())
+            )
+
+    // --- LIVE SHARED CLOUD FIRESTORE STREAMS (`cipy` & `obyvatele` in `bds-portal-b2278`) ---
+    // Eagerly started on app launch so all documents cache locally in Firestore persistent cache.
+
+    private val portalCipyStream: StateFlow<FirebaseStreamState<PortalCollectionBatch<CipDocument>>> =
+        combine(firebaseUserFlow, portalReconnectNonce) { user, nonce -> user to nonce }
+            .flatMapLatest { (user, _) ->
+                if (user == null || user.uid.isBlank()) {
+                    flowOf(
+                        FirebaseStreamState.Error(
+                            message = "Pro přístup do sdílené databáze se přihlaste Google účtem.",
+                            isPermissionDenied = true
+                        )
+                    )
+                } else {
+                    portalRepository.observeAllCipy()
+                        .map<PortalCollectionBatch<CipDocument>, FirebaseStreamState<PortalCollectionBatch<CipDocument>>> {
+                            FirebaseStreamState.Success(it)
+                        }
+                        .onStart { emit(FirebaseStreamState.Loading) }
+                        .catch { error ->
+                            val fsErr = unwrapFirestoreException(error)
+                            if (fsErr == null && error is CancellationException) throw error
+                            val rootError = fsErr ?: error
+                            Log.w(TAG, "Chyba odběru kolekce cipy", rootError)
+                            val isPerm = fsErr?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED
+                            emit(
+                                FirebaseStreamState.Error(
+                                    message = rootError.localizedMessage ?: "Chyba připojení ke kolekci cipy.",
+                                    isPermissionDenied = isPerm
+                                )
+                            )
+                        }
+                }
+            }
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.Eagerly,
+                initialValue = FirebaseStreamState.Loading
+            )
+
+    private val portalObyvateleStream: StateFlow<FirebaseStreamState<PortalCollectionBatch<ObyvatelDocument>>> =
+        combine(firebaseUserFlow, portalReconnectNonce) { user, nonce -> user to nonce }
+            .flatMapLatest { (user, _) ->
+                if (user == null || user.uid.isBlank()) {
+                    flowOf(
+                        FirebaseStreamState.Error(
+                            message = "Pro přístup do sdílené databáze se přihlaste Google účtem.",
+                            isPermissionDenied = true
+                        )
+                    )
+                } else {
+                    portalRepository.observeAllObyvatele()
+                        .map<PortalCollectionBatch<ObyvatelDocument>, FirebaseStreamState<PortalCollectionBatch<ObyvatelDocument>>> {
+                            FirebaseStreamState.Success(it)
+                        }
+                        .onStart { emit(FirebaseStreamState.Loading) }
+                        .catch { error ->
+                            val fsErr = unwrapFirestoreException(error)
+                            if (fsErr == null && error is CancellationException) throw error
+                            val rootError = fsErr ?: error
+                            Log.w(TAG, "Chyba odběru kolekce obyvatele", rootError)
+                            val isPerm = fsErr?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED
+                            emit(
+                                FirebaseStreamState.Error(
+                                    message = rootError.localizedMessage ?: "Chyba připojení ke kolekci obyvatele.",
+                                    isPermissionDenied = isPerm
+                                )
+                            )
+                        }
+                }
+            }
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.Eagerly,
+                initialValue = FirebaseStreamState.Loading
+            )
+
+    private val portalHandoverTemplateStream: StateFlow<PredavaciFormularTemplate> =
+        combine(firebaseUserFlow, portalReconnectNonce) { user, nonce -> user to nonce }
+            .flatMapLatest { (user, _) ->
+                if (user == null || user.uid.isBlank()) {
+                    flowOf(PredavaciFormularTemplate())
+                } else {
+                    portalRepository.observePredavaciFormular()
+                        .catch { error ->
+                            val fsErr = unwrapFirestoreException(error)
+                            if (fsErr == null && error is CancellationException) throw error
+                            Log.w(TAG, "Chyba odběru šablony předávacího formuláře", fsErr ?: error)
+                            emit(PredavaciFormularTemplate())
+                        }
+                }
+            }
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.Eagerly,
+                initialValue = PredavaciFormularTemplate()
+            )
+
+    private val portalProtokolyPendingStream: StateFlow<Boolean> =
+        combine(firebaseUserFlow, portalReconnectNonce) { user, nonce -> user to nonce }
+            .flatMapLatest { (user, _) ->
+                if (user == null || user.uid.isBlank()) {
+                    flowOf(false)
+                } else {
+                    portalRepository.observeProtokolyPendingWrites()
+                }
+            }
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.Eagerly,
+                initialValue = false
+            )
+
+    private val portalSyncMetadataFlow = combine(
+        isDeviceOnlineFlow,
+        portalProtokolyPendingStream,
+        queuedWritePendingFlow
+    ) { isOnline, protokolyPending, queuedPending ->
+        Triple(isOnline, protokolyPending, queuedPending)
+    }
+
+    private val portalDbStateFlow: StateFlow<PortalDatabaseUiState> = combine(
+        firebaseUserFlow,
+        portalCipyStream,
+        portalObyvateleStream,
+        portalHandoverTemplateStream,
+        portalSyncMetadataFlow
+    ) { user, cipyState, obyvateleState, handoverTemplate, syncMeta ->
+        val cipyBatch = (cipyState as? FirebaseStreamState.Success)?.data
+        val obyvateleBatch = (obyvateleState as? FirebaseStreamState.Success)?.data
+        val cipy = cipyBatch?.items.orEmpty()
+        val obyvatele = obyvateleBatch?.items.orEmpty()
+
+        val cipyErr = (cipyState as? FirebaseStreamState.Error)?.message
+        val obyvateleErr = (obyvateleState as? FirebaseStreamState.Error)?.message
+        val firstError = (cipyState as? FirebaseStreamState.Error)
+            ?: (obyvateleState as? FirebaseStreamState.Error)
+        val connectionStatus = when {
+            firstError != null && firstError.isPermissionDenied && user == null ->
+                PortalConnectionStatus.AUTH_REQUIRED
+            firstError != null -> PortalConnectionStatus.ERROR
+            cipyState is FirebaseStreamState.Loading || obyvateleState is FirebaseStreamState.Loading ->
+                PortalConnectionStatus.CONNECTING
+            else -> PortalConnectionStatus.CONNECTED
+        }
+
+        val isDeviceOffline = !syncMeta.first
+        val isFromCache = (cipyBatch?.isFromCache == true) || (obyvateleBatch?.isFromCache == true)
+        val hasPendingWrites = (cipyBatch?.hasPendingWrites == true) ||
+            (obyvateleBatch?.hasPendingWrites == true) ||
+            syncMeta.second ||
+            syncMeta.third
+
+        PortalDatabaseUiState(
+            projectId = portalRepository.projectId,
+            databaseName = portalRepository.databaseName,
+            connectionStatus = connectionStatus,
+            isDeviceOffline = isDeviceOffline,
+            isFromCache = isFromCache,
+            hasPendingWrites = hasPendingWrites,
+            pendingChipIds = cipyBatch?.pendingIds.orEmpty(),
+            errorMessage = firstError?.message,
+            cipyError = cipyErr,
+            obyvateleError = obyvateleErr,
+            cipy = cipy,
+            obyvatele = obyvatele,
+            cipyById = cipy.associateBy { it.kartaCislo },
+            obyvateleById = obyvatele.associateBy { it.bytId },
+            activeChipsByBytId = cipy
+                .filter { it.aktivni && !it.bytId.isNullOrBlank() }
+                .groupBy { it.bytId!! },
+            handoverTemplate = handoverTemplate
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.Eagerly,
+        initialValue = PortalDatabaseUiState(projectId = portalRepository.projectId)
+    )
+
+    // Real-time popup stream: subscribes to the opened chip, its resident, and all active chips for that apartment
+    private val activeScanPopupFlow: Flow<ScanPopupState?> = combine(
+        activeScanMetaFlow,
+        portalDbStateFlow,
+        firebaseUserFlow
+    ) { meta, portalDb, user -> Triple(meta, portalDb, user) }
+        .flatMapLatest { (meta, portalDb, user) ->
+            if (meta == null) {
+                flowOf(null)
+            } else if (user == null || user.uid.isBlank()) {
+                val cachedCip = portalDb.cipyById[meta.queriedId]
+                val cachedBytId = cachedCip?.bytId
+                flowOf(
+                    ScanPopupState(
+                        calculation = meta.calculation,
+                        queriedId = meta.queriedId,
+                        matchedCip = cachedCip,
+                        matchedObyvatel = cachedBytId?.let { portalDb.obyvateleById[it] },
+                        activeChipsForByt = cachedBytId?.let { portalDb.activeChipsByBytId[it] }.orEmpty(),
+                        scanSource = meta.scanSource,
+                        timestamp = meta.timestamp,
+                        lookupError = meta.lookupError,
+                        isFromCache = portalDb.isOfflineMode,
+                        hasPendingWrites = portalDb.pendingChipIds.contains(meta.queriedId)
+                    )
+                )
+            } else {
+                portalRepository.observeCip(meta.queriedId)
+                    .catch { emit(portalDb.cipyById[meta.queriedId]) }
+                    .flatMapLatest { liveCip ->
+                        val resolvedCip = liveCip ?: portalDb.cipyById[meta.queriedId]
+                        val bytId = resolvedCip?.bytId
+                        val chipPending = portalDb.pendingChipIds.contains(meta.queriedId)
+                        if (bytId.isNullOrBlank()) {
+                            flowOf(
+                                ScanPopupState(
+                                    calculation = meta.calculation,
+                                    queriedId = meta.queriedId,
+                                    matchedCip = resolvedCip,
+                                    matchedObyvatel = null,
+                                    activeChipsForByt = emptyList(),
+                                    scanSource = meta.scanSource,
+                                    timestamp = meta.timestamp,
+                                    lookupError = meta.lookupError,
+                                    isFromCache = portalDb.isOfflineMode,
+                                    hasPendingWrites = chipPending
+                                )
+                            )
+                        } else {
+                            combine(
+                                portalRepository.observeObyvatel(bytId)
+                                    .catch { emit(portalDb.obyvateleById[bytId]) },
+                                portalRepository.observeActiveChipsForByt(bytId)
+                                    .catch { emit(portalDb.activeChipsByBytId[bytId].orEmpty()) }
+                            ) { liveObyvatel, liveActiveChips ->
+                                ScanPopupState(
+                                    calculation = meta.calculation,
+                                    queriedId = meta.queriedId,
+                                    matchedCip = resolvedCip,
+                                    matchedObyvatel = liveObyvatel ?: portalDb.obyvateleById[bytId],
+                                    activeChipsForByt = liveActiveChips,
+                                    scanSource = meta.scanSource,
+                                    timestamp = meta.timestamp,
+                                    lookupError = meta.lookupError,
+                                    isFromCache = portalDb.isOfflineMode,
+                                    hasPendingWrites = chipPending || liveActiveChips.any {
+                                        portalDb.pendingChipIds.contains(it.kartaCislo)
+                                    }
+                                )
+                            }
+                        }
+                    }
+            }
+        }
+
+    // Real-time reverse-lookup popup stream for selected resident / apartment + handover history
+    private val activeResidentPopupFlow: Flow<ResidentPopupState?> = combine(
+        activeResidentBytIdFlow,
+        portalDbStateFlow,
+        firebaseUserFlow
+    ) { bytId, portalDb, user -> Triple(bytId, portalDb, user) }
+        .flatMapLatest { (bytId, portalDb, user) ->
+            if (bytId.isNullOrBlank()) {
+                flowOf(null)
+            } else if (user == null || user.uid.isBlank()) {
+                val cachedObyvatel = portalDb.obyvateleById[bytId]
+                if (cachedObyvatel == null) {
+                    flowOf(null)
+                } else {
+                    val cachedAll = portalDb.cipy.filter { it.bytId == bytId }
+                    flowOf(
+                        ResidentPopupState(
+                            obyvatel = cachedObyvatel,
+                            activeChips = cachedAll.filter { it.aktivni },
+                            allChips = cachedAll,
+                            handoverProtocols = emptyList(),
+                            isFromCache = portalDb.isOfflineMode,
+                            hasPendingWrites = cachedAll.any { portalDb.pendingChipIds.contains(it.kartaCislo) }
+                        )
+                    )
+                }
+            } else {
+                combine(
+                    portalRepository.observeObyvatel(bytId)
+                        .catch { emit(portalDb.obyvateleById[bytId]) },
+                    portalRepository.observeActiveChipsForByt(bytId)
+                        .catch { emit(portalDb.activeChipsByBytId[bytId].orEmpty()) },
+                    portalRepository.observeAllChipsForByt(bytId)
+                        .catch { emit(portalDb.cipy.filter { it.bytId == bytId }) },
+                    portalRepository.observeProtokolyForByt(bytId)
+                        .catch { emit(emptyList()) }
+                ) { liveObyvatel, liveActive, liveAll, liveProtocols ->
+                    val resolvedObyvatel = liveObyvatel ?: portalDb.obyvateleById[bytId]
+                    if (resolvedObyvatel == null) {
+                        null
+                    } else {
+                        ResidentPopupState(
+                            obyvatel = resolvedObyvatel,
+                            activeChips = liveActive,
+                            allChips = liveAll,
+                            handoverProtocols = liveProtocols,
+                            isFromCache = portalDb.isOfflineMode,
+                            hasPendingWrites = portalDb.hasPendingWrites ||
+                                liveAll.any { portalDb.pendingChipIds.contains(it.kartaCislo) }
+                        )
+                    }
+                }
+            }
+        }
+
+    private val firebasePortalActionFlow = combine(
+        firebaseSubmittingFlow,
+        firebaseErrorFlow,
+        firebaseStatusFlow
+    ) { submitting, err, status ->
+        Triple(submitting, err, status)
+    }
+
+    private val firebasePortalFlow: StateFlow<FirebasePortalUiState> = combine(
+        firebaseUserFlow,
+        myRegistrationStream,
+        globalPolicyStream,
+        isAdminFlow,
+        adminRegistrationsStream,
+        firebasePortalActionFlow,
+        effectiveTodayNfcCountFlow
+    ) { values ->
+        val user = values[0] as FirebaseUser?
+        @Suppress("UNCHECKED_CAST")
+        val myRegState = values[1] as FirebaseStreamState<UserRegistrationRecord?>
+        val policy = values[2] as GlobalServicePolicy
+        val isAdmin = values[3] as Boolean
+        @Suppress("UNCHECKED_CAST")
+        val adminRegState = values[4] as FirebaseStreamState<List<UserRegistrationRecord>>
+        @Suppress("UNCHECKED_CAST")
+        val actionTriple = values[5] as Triple<Boolean, String?, String?>
+        val todayNfcCount = values[6] as Int
+
+        val myRegistration = (myRegState as? FirebaseStreamState.Success)?.data
+        val streamError = (myRegState as? FirebaseStreamState.Error)?.message
+            ?: (adminRegState as? FirebaseStreamState.Error)?.message
+
+        val effective = ServiceAccessResolver.resolveAll(
+            isSignedIn = user != null,
+            isAdmin = isAdmin,
+            registration = myRegistration,
+            policy = policy,
+            todayNfcScanCount = todayNfcCount
+        )
+
+        FirebasePortalUiState(
+            isSignedIn = user != null,
+            firebaseUid = user?.uid,
+            googleDisplayName = user?.displayName.orEmpty(),
+            googleEmail = user?.email.orEmpty(),
+            isEmailVerified = user?.isEmailVerified == true,
+            isAdmin = isAdmin,
+            myRegistration = myRegistration,
+            myRegistrationLoading = myRegState is FirebaseStreamState.Loading,
+            globalPolicy = policy,
+            effectiveServices = effective,
+            allRegistrations = (adminRegState as? FirebaseStreamState.Success)?.data.orEmpty(),
+            adminListLoading = adminRegState is FirebaseStreamState.Loading,
+            isSubmitting = actionTriple.first,
+            todayNfcScanCount = todayNfcCount,
+            dailyNfcLimit = ServiceAccessResolver.UNREGISTERED_DAILY_NFC_LIMIT,
+            hasUnlimitedNfc = ServiceAccessResolver.hasApprovedUnlimitedNfc(myRegistration, policy),
+            errorMessage = actionTriple.second ?: streamError,
+            statusMessage = actionTriple.third
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000L),
+        initialValue = FirebasePortalUiState()
+    )
+
+    private val historyDataFlow = combine(
+        repository.allHistory,
+        repository.getTodayScanCount(),
+        repository.recentScans
+    ) { history, todayScans, recentScans ->
+        Triple(history, todayScans, recentScans)
+    }
+
+    private val filterControlsFlow = combine(
+        searchQueryFlow,
+        databaseViewModeFlow,
+        cpFilterFlow,
+        chipStatusFilterFlow,
+        historyFilterFlow
+    ) { searchQuery, viewMode, cpFilter, chipStatusFilter, historyFilter ->
+        FilterControlsSnapshot(searchQuery, viewMode, cpFilter, chipStatusFilter, historyFilter)
+    }
+
+    private val handoverDialogsFlow = combine(
+        handoverDraftFlow,
+        handoverPreviewFlow
+    ) { draft, preview -> draft to preview }
+
+    private val dialogStateFlow = combine(
+        nfcStatusFlow,
+        activeScanPopupFlow,
+        activeResidentPopupFlow,
+        handoverDialogsFlow,
+        pendingImportFlow,
+        isBusyFlow
+    ) { values ->
+        val nfcStatus = values[0] as NfcHardwareStatus
+        val scanPopup = values[1] as ScanPopupState?
+        val residentPopup = values[2] as ResidentPopupState?
+        @Suppress("UNCHECKED_CAST")
+        val handoverPair = values[3] as Pair<HandoverProtocolDraft?, HandoverPreviewPayload?>
+        val pendingImport = values[4] as ParsedTable?
+        val isBusy = values[5] as Boolean
+        DialogSnapshot(
+            nfcStatus = nfcStatus,
+            scanPopup = scanPopup,
+            residentPopup = residentPopup,
+            handoverDraft = handoverPair.first,
+            handoverPreview = handoverPair.second,
+            pendingImport = pendingImport,
+            isBusy = isBusy
+        )
+    }
+
+    val uiState: StateFlow<MainUiState> = combine(
+        authStateFlow,
+        firebasePortalFlow,
+        portalDbStateFlow,
+        historyDataFlow,
+        filterControlsFlow,
+        dialogStateFlow
+    ) { values ->
+        val auth = values[0] as AuthUiState
+        val firebasePortal = values[1] as FirebasePortalUiState
+        val portalDb = values[2] as PortalDatabaseUiState
+        @Suppress("UNCHECKED_CAST")
+        val historyTriple = values[3] as Triple<List<ScanHistoryEntity>, Int, List<ScanHistoryEntity>>
+        val filters = values[4] as FilterControlsSnapshot
+        val dialogs = values[5] as DialogSnapshot
+
+        val query = filters.searchQuery.trim().lowercase()
+        val normalizedDigitQuery = normalizeKartaCislo(filters.searchQuery)
+        val cpFilter = filters.cpFilter
+
+        val filteredObyvatele = portalDb.obyvatele.filter { ob ->
+            val matchesCp = cpFilter == "Vše" || ob.cp.equals(cpFilter, ignoreCase = true)
+            val matchesQuery = query.isEmpty() ||
+                ob.uzivatel.lowercase().contains(query) ||
+                ob.prostor.lowercase().contains(query) ||
+                ob.bytId.lowercase().contains(query) ||
+                ob.cp.lowercase().contains(query) ||
+                ob.telefon.lowercase().contains(query) ||
+                ob.email.lowercase().contains(query) ||
+                ob.dalsiTelefony.any { it.lowercase().contains(query) }
+            matchesCp && matchesQuery
+        }
+
+        val filteredCipy = portalDb.cipy.filter { cip ->
+            val matchesCp = cpFilter == "Vše" || cip.cp.equals(cpFilter, ignoreCase = true)
+            val matchesStatus = when (filters.chipStatusFilter) {
+                ChipStatusFilter.ALL -> true
+                ChipStatusFilter.ACTIVE -> cip.aktivni
+                ChipStatusFilter.INACTIVE -> !cip.aktivni
+                ChipStatusFilter.SERVICE_RESERVE -> cip.bytId == null ||
+                    cip.kategorie.equals(CipKategorie.SERVIS.rawValue, ignoreCase = true) ||
+                    cip.kategorie.equals(CipKategorie.REZERVA.rawValue, ignoreCase = true) ||
+                    cip.kategorie.equals(CipKategorie.OSTATNI.rawValue, ignoreCase = true)
+            }
+            val linkedResident = cip.bytId?.let { portalDb.obyvateleById[it] }
+            val matchesQuery = query.isEmpty() ||
+                cip.kartaCislo.lowercase().contains(query) ||
+                (normalizedDigitQuery.isNotEmpty() && cip.kartaCislo.contains(normalizedDigitQuery)) ||
+                cip.puvodniOznaceni.lowercase().contains(query) ||
+                cip.cp.lowercase().contains(query) ||
+                (cip.bytId?.lowercase()?.contains(query) == true) ||
+                cip.kategorie.lowercase().contains(query) ||
+                cip.poznamka.lowercase().contains(query) ||
+                (linkedResident?.uzivatel?.lowercase()?.contains(query) == true) ||
+                (linkedResident?.prostor?.lowercase()?.contains(query) == true)
+            matchesCp && matchesStatus && matchesQuery
+        }
+
+        val filteredHistory = when (filters.historyFilter) {
+            HistoryFilter.ALL -> historyTriple.first
+            HistoryFilter.MATCHED -> historyTriple.first.filter { it.isMatched }
+            HistoryFilter.UNMATCHED -> historyTriple.first.filter { !it.isMatched }
+        }
+
+        MainUiState(
+            auth = auth,
+            firebasePortal = firebasePortal,
+            portalDb = portalDb,
+            nfcStatus = dialogs.nfcStatus,
+            databaseViewMode = filters.viewMode,
+            cpFilter = cpFilter,
+            chipStatusFilter = filters.chipStatusFilter,
+            filteredCipy = filteredCipy,
+            filteredObyvatele = filteredObyvatele,
+            searchQuery = filters.searchQuery,
+            history = historyTriple.first,
+            filteredHistory = filteredHistory,
+            historyFilter = filters.historyFilter,
+            chipCount = portalDb.cipy.size,
+            residentCount = portalDb.obyvatele.size,
+            todayScanCount = historyTriple.second,
+            recentScans = historyTriple.third,
+            activeScanPopup = dialogs.scanPopup,
+            activeResidentPopup = dialogs.residentPopup,
+            handoverDraft = dialogs.handoverDraft,
+            handoverPreview = dialogs.handoverPreview,
+            pendingImport = dialogs.pendingImport,
+            isBusy = dialogs.isBusy
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = MainUiState(
+            auth = authStateFlow.value,
+            portalDb = PortalDatabaseUiState(projectId = portalRepository.projectId)
+        )
+    )
+
+    // --- FIREBASE PORTAL RETRY & REGISTRATION SYSTEM ---
+
+    fun reconnectPortalStreams() {
+        portalReconnectNonce.value += 1
+    }
+
+    fun clearFirebaseMessages() {
+        firebaseErrorFlow.value = null
+        firebaseStatusFlow.value = null
+    }
+
+    fun reportFirebaseAuthSuccess() {
+        firebaseErrorFlow.value = null
+        val email = Firebase.auth.currentUser?.email.orEmpty()
+        firebaseStatusFlow.value = if (email.isNotBlank()) {
+            "Google účet připojen ($email). Pro odemčení služeb odešlete nebo vyčkejte na schválení registrace."
+        } else {
+            "Google účet připojen k projektu ${portalRepository.projectId}."
+        }
+    }
+
+    fun reportFirebaseAuthError(message: String) {
+        firebaseErrorFlow.value = message
+    }
+
+    fun submitFirebaseRegistration(
+        fullName: String,
+        email: String,
+        organization: String,
+        phone: String
+    ) {
+        firebaseErrorFlow.value = null
+        firebaseStatusFlow.value = null
+        viewModelScope.launch {
+            firebaseSubmittingFlow.value = true
+            val result = firebaseRepository.submitOrUpdateMyRegistration(
+                fullName = fullName,
+                email = email,
+                organization = organization,
+                phone = phone
+            )
+            firebaseSubmittingFlow.value = false
+            result.onSuccess {
+                firebaseStatusFlow.value =
+                    "Žádost o registraci byla uložena do Firebase (kolekce users) a čeká na schválení správcem."
+                _events.emit("Žádost o registraci byla odeslána do Firebase.")
+            }.onFailure { err ->
+                firebaseErrorFlow.value = err.message ?: "Nepodařilo se uložit registraci."
+            }
+        }
+    }
+
+    fun cancelMyPendingRegistration() {
+        firebaseErrorFlow.value = null
+        firebaseStatusFlow.value = null
+        viewModelScope.launch {
+            firebaseSubmittingFlow.value = true
+            val result = firebaseRepository.cancelMyPendingRegistration()
+            firebaseSubmittingFlow.value = false
+            result.onSuccess {
+                firebaseStatusFlow.value = "Vaše žádost o registraci byla zrušena a odstraněna z Firebase."
+                _events.emit("Žádost o registraci byla zrušena.")
+            }.onFailure { err ->
+                firebaseErrorFlow.value = err.message ?: "Žádost se nepodařilo zrušit."
+            }
+        }
+    }
+
+    fun adminUpdateUserAccess(
+        targetUserId: String,
+        accountStatus: UserAccountStatus,
+        services: ServicePermissions
+    ) {
+        firebaseErrorFlow.value = null
+        firebaseStatusFlow.value = null
+        viewModelScope.launch {
+            firebaseSubmittingFlow.value = true
+            val result = firebaseRepository.adminUpdateUserAccess(
+                targetUserId = targetUserId,
+                accountStatus = accountStatus,
+                services = services
+            )
+            firebaseSubmittingFlow.value = false
+            result.onSuccess {
+                firebaseStatusFlow.value = "Oprávnění uživatele byla aktualizována."
+            }.onFailure { err ->
+                firebaseErrorFlow.value = err.message ?: "Aktualizace oprávnění se nezdařila."
+            }
+        }
+    }
+
+    fun adminDeleteUserRegistration(targetUserId: String) {
+        firebaseErrorFlow.value = null
+        firebaseStatusFlow.value = null
+        viewModelScope.launch {
+            firebaseSubmittingFlow.value = true
+            val result = firebaseRepository.adminDeleteUserRegistration(targetUserId)
+            firebaseSubmittingFlow.value = false
+            result.onSuccess {
+                firebaseStatusFlow.value = "Registrace byla zrušena a záznam smazán z databáze Firebase."
+                _events.emit("Registrace uživatele byla odstraněna z databáze.")
+            }.onFailure { err ->
+                firebaseErrorFlow.value = err.message ?: "Odstranění registrace se nezdařilo."
+            }
+        }
+    }
+
+    fun adminSaveGlobalPolicy(policy: GlobalServicePolicy) {
+        firebaseErrorFlow.value = null
+        firebaseStatusFlow.value = null
+        viewModelScope.launch {
+            firebaseSubmittingFlow.value = true
+            val result = firebaseRepository.adminSaveGlobalPolicy(policy)
+            firebaseSubmittingFlow.value = false
+            result.onSuccess {
+                firebaseStatusFlow.value = "Globální politika služeb byla uložena."
+                _events.emit("Nastavení systému povolování služeb bylo uloženo.")
+            }.onFailure { err ->
+                firebaseErrorFlow.value = err.message ?: "Nepodařilo se uložit politiku služeb."
+            }
+        }
+    }
+
+    suspend fun prepareForFirebaseSignOut() {
+        firebaseErrorFlow.value = null
+        firebaseStatusFlow.value = null
+    }
+
+    private fun checkServiceAllowed(feature: AppServiceFeature): Boolean {
+        val status = uiState.value.firebasePortal.effectiveServices[feature]
+        if (status == null || status.allowed) return true
+        viewModelScope.launch {
+            _restrictedFeatureEvents.emit(feature)
+            _events.emit("${feature.titleCs}: ${status.statusLabel}")
+        }
+        return false
+    }
+
+    // --- LOCAL SECURITY & NAVIGATION ---
+
+    fun openRegistrationScreen() {
+        clearFirebaseMessages()
+        authStateFlow.value = authStateFlow.value.copy(
+            showRegistrationModal = true,
+            errorMessage = null
+        )
+    }
+
+    fun closeRegistrationScreen() {
+        clearFirebaseMessages()
+        authStateFlow.value = authStateFlow.value.copy(
+            showRegistrationModal = false,
+            errorMessage = null
+        )
+    }
+
+    fun setupAccount(username: String, password: String, confirmPassword: String) {
+        if (password != confirmPassword) {
+            authStateFlow.value = authStateFlow.value.copy(
+                errorMessage = "Zadaná hesla se neshodují."
+            )
+            return
+        }
+
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.Default) {
+                authManager.createOrUpdateAccount(username, password)
+            }
+            result.onSuccess {
+                failedLoginAttempts = 0
+                authStateFlow.value = authStateFlow.value.copy(
+                    isAccountConfigured = true,
+                    isAuthenticated = true,
+                    isGuestMode = false,
+                    showRegistrationModal = false,
+                    storedUsername = username.trim(),
+                    profile = authManager.getRegisteredProfile(),
+                    errorMessage = null,
+                    lockoutSecondsRemaining = 0
+                )
+            }.onFailure { err ->
+                authStateFlow.value = authStateFlow.value.copy(
+                    errorMessage = err.message ?: "Účet se nepodařilo vytvořit."
+                )
+            }
+        }
+    }
+
+    fun login(username: String, password: String) {
+        if (authStateFlow.value.lockoutSecondsRemaining > 0) return
+
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.Default) {
+                authManager.verifyLogin(username, password)
+            }
+            if (ok) {
+                failedLoginAttempts = 0
+                authStateFlow.value = authStateFlow.value.copy(
+                    isAuthenticated = true,
+                    isGuestMode = false,
+                    showRegistrationModal = false,
+                    storedUsername = authManager.getStoredUsername().orEmpty(),
+                    profile = authManager.getRegisteredProfile(),
+                    errorMessage = null,
+                    lockoutSecondsRemaining = 0
+                )
+            } else {
+                failedLoginAttempts++
+                if (failedLoginAttempts >= 5) {
+                    failedLoginAttempts = 0
+                    startLockoutCooldown()
+                } else {
+                    val remaining = 5 - failedLoginAttempts
+                    authStateFlow.value = authStateFlow.value.copy(
+                        errorMessage = "Nesprávné uživatelské jméno nebo heslo (zbývá pokusů: $remaining)."
+                    )
+                }
+            }
+        }
+    }
+
+    private fun startLockoutCooldown() {
+        lockoutJob?.cancel()
+        lockoutJob = viewModelScope.launch {
+            for (sec in 30 downTo 1) {
+                authStateFlow.value = authStateFlow.value.copy(
+                    errorMessage = null,
+                    lockoutSecondsRemaining = sec
+                )
+                delay(1000)
+            }
+            authStateFlow.value = authStateFlow.value.copy(
+                lockoutSecondsRemaining = 0,
+                errorMessage = null
+            )
+        }
+    }
+
+    fun updateBiometricAvailability(available: Boolean) {
+        if (authStateFlow.value.isBiometricAvailable != available) {
+            authStateFlow.value = authStateFlow.value.copy(isBiometricAvailable = available)
+        }
+    }
+
+    fun onBiometricAuthenticated() {
+        if (!authStateFlow.value.isAccountConfigured) return
+        lockoutJob?.cancel()
+        failedLoginAttempts = 0
+        authStateFlow.value = authStateFlow.value.copy(
+            isAuthenticated = true,
+            isGuestMode = false,
+            showRegistrationModal = false,
+            storedUsername = authManager.getStoredUsername().orEmpty(),
+            profile = authManager.getRegisteredProfile(),
+            errorMessage = null,
+            lockoutSecondsRemaining = 0
+        )
+    }
+
+    fun reportBiometricError(message: String) {
+        authStateFlow.value = authStateFlow.value.copy(errorMessage = message)
+    }
+
+    fun logout() {
+        if (!authStateFlow.value.isAccountConfigured) return
+        activeScanMetaFlow.value = null
+        activeResidentBytIdFlow.value = null
+        handoverDraftFlow.value = null
+        handoverPreviewFlow.value = null
+        authStateFlow.value = authStateFlow.value.copy(
+            isAuthenticated = false,
+            showRegistrationModal = false,
+            errorMessage = null
+        )
+    }
+
+    fun lockIfAutoLockEnabled() {
+        val current = authStateFlow.value
+        if (current.isAccountConfigured &&
+            current.isAuthenticated &&
+            current.securitySettings.autoLockOnBackground
+        ) {
+            logout()
+        }
+    }
+
+    fun setRememberUsername(remember: Boolean) {
+        val updated = authStateFlow.value.securitySettings.copy(rememberUsername = remember)
+        authManager.updateSettings(updated)
+        authStateFlow.value = authStateFlow.value.copy(securitySettings = updated)
+    }
+
+    fun updateSecuritySettings(settings: SecuritySettings) {
+        authManager.updateSettings(settings)
+        authStateFlow.value = authStateFlow.value.copy(securitySettings = settings)
+    }
+
+    fun changePassword(current: String, next: String, confirm: String): Result<Unit> {
+        if (next != confirm) {
+            return Result.failure(IllegalArgumentException("Nová hesla se neshodují."))
+        }
+        return authManager.changePassword(current, next)
+    }
+
+    // --- NFC, FIRESTORE LOOKUP, RESIDENTS & CHIPS ---
+
+    fun updateNfcStatus(status: NfcHardwareStatus) {
+        nfcStatusFlow.value = status
+    }
+
+    fun updateSearchQuery(query: String) {
+        searchQueryFlow.value = query
+    }
+
+    fun updateDatabaseViewMode(mode: DatabaseViewMode) {
+        databaseViewModeFlow.value = mode
+    }
+
+    fun updateCpFilter(cp: String) {
+        cpFilterFlow.value = cp
+    }
+
+    fun updateChipStatusFilter(filter: ChipStatusFilter) {
+        chipStatusFilterFlow.value = filter
+    }
+
+    fun updateHistoryFilter(filter: HistoryFilter) {
+        historyFilterFlow.value = filter
+    }
+
+    fun dismissScanPopup() {
+        activeScanMetaFlow.value = null
+    }
+
+    fun openChipDetail(kartaCislo: String, source: String = ScanHistoryEntity.SOURCE_MANUAL, timestamp: Long = System.currentTimeMillis()) {
+        val cleanId = normalizeKartaCislo(kartaCislo).ifEmpty { kartaCislo.trim() }
+        if (cleanId.isEmpty()) return
+        activeScanMetaFlow.value = ActiveScanMeta(
+            queriedId = cleanId,
+            calculation = null,
+            scanSource = source,
+            timestamp = timestamp
+        )
+    }
+
+    fun openResidentDetail(bytId: String) {
+        if (bytId.isBlank()) return
+        activeResidentBytIdFlow.value = bytId.trim()
+    }
+
+    fun dismissResidentDetail() {
+        activeResidentBytIdFlow.value = null
+    }
+
+    // --- HANDOVER PROTOCOL (`nastaveni/predavaci_formular` & `predavaci_protokoly`) ---
+
+    fun openHandoverFromScan(popup: ScanPopupState) {
+        val portalDb = uiState.value.portalDb
+        val cip = popup.matchedCip
+        val ob = popup.matchedObyvatel
+        val bytId = cip?.bytId?.takeIf { it.isNotBlank() } ?: ob?.bytId.orEmpty()
+        val availableChips = if (bytId.isNotBlank()) {
+            val aptChips = portalDb.cipy.filter { it.bytId == bytId }
+            when {
+                cip != null && aptChips.none { it.kartaCislo == cip.kartaCislo } -> listOf(cip) + aptChips
+                aptChips.isNotEmpty() -> aptChips
+                cip != null -> listOf(cip)
+                else -> emptyList()
+            }
+        } else {
+            listOfNotNull(cip)
+        }
+        val selectedId = cip?.kartaCislo ?: popup.queriedId
+        handoverDraftFlow.value = HandoverProtocolDraft(
+            bytId = bytId,
+            cp = ob?.cp?.takeIf { it.isNotBlank() } ?: cip?.cp.orEmpty(),
+            prostor = ob?.prostor.orEmpty(),
+            uzivatel = ob?.uzivatel.orEmpty(),
+            emailPrijemce = ob?.email.orEmpty(),
+            availableChips = availableChips,
+            initialSelectedChipIds = if (selectedId.isNotBlank()) setOf(selectedId) else emptySet(),
+            initialActionType = HandoverActionType.PREDANI
+        )
+    }
+
+    fun openHandoverFromResident(popup: ResidentPopupState) {
+        val ob = popup.obyvatel
+        val defaultChecked = popup.activeChips.map { it.kartaCislo }.toSet()
+        handoverDraftFlow.value = HandoverProtocolDraft(
+            bytId = ob.bytId,
+            cp = ob.cp,
+            prostor = ob.prostor,
+            uzivatel = ob.uzivatel,
+            emailPrijemce = ob.email,
+            availableChips = popup.allChips,
+            initialSelectedChipIds = defaultChecked,
+            initialActionType = HandoverActionType.PREDANI
+        )
+    }
+
+    fun dismissHandoverDraft() {
+        handoverDraftFlow.value = null
+    }
+
+    fun dismissHandoverPreview() {
+        handoverPreviewFlow.value = null
+    }
+
+    fun markHandoverEmailLaunched() {
+        val current = handoverPreviewFlow.value ?: return
+        if (current.autoLaunchEmail) {
+            handoverPreviewFlow.value = current.copy(autoLaunchEmail = false)
+        }
+    }
+
+    fun openHandoverHistoryPreview(record: PredavaciProtokolRecord) {
+        val portalDb = uiState.value.portalDb
+        val template = portalDb.handoverTemplate
+        val html = HandoverProtocolFormatter.buildHtmlDocument(record, template, portalDb.cipyById)
+        val subject = HandoverProtocolFormatter.buildEmailSubject(template, record)
+        val body = HandoverProtocolFormatter.buildEmailBodyText(record, template, portalDb.cipyById)
+        handoverPreviewFlow.value = HandoverPreviewPayload(
+            record = record,
+            template = template,
+            htmlContent = html,
+            emailSubject = subject,
+            emailBodyText = body,
+            autoLaunchEmail = false
+        )
+    }
+
+    fun submitHandoverProtocol(
+        bytId: String,
+        cp: String,
+        prostor: String,
+        uzivatel: String,
+        emailPrijemce: String,
+        predaneCipy: List<String>,
+        actionType: HandoverActionType,
+        poznamka: String
+    ) {
+        if (!ensurePortalSignedInForWrite()) return
+        val portalDb = uiState.value.portalDb
+        val template = portalDb.handoverTemplate
+        val cleanChips = predaneCipy.mapNotNull {
+            normalizeKartaCislo(it).ifEmpty { it.trim() }.takeIf { id -> id.isNotEmpty() }
+        }.distinct()
+        if (cleanChips.isEmpty()) {
+            viewModelScope.launch {
+                _events.emit("Vyberte alespoň jeden čip k předání nebo vrácení.")
+            }
+            return
+        }
+
+        val record = PredavaciProtokolRecord(
+            nazevProtokolu = template.nazev,
+            bytId = bytId.trim(),
+            cp = cp.trim(),
+            prostor = prostor.trim(),
+            uzivatel = uzivatel.trim(),
+            emailPrijemce = emailPrijemce.trim(),
+            predaneCipy = cleanChips,
+            typUkonu = actionType.rawValue,
+            poznamka = poznamka.trim(),
+            odeslanoZ = PredavaciProtokolRecord.SOURCE_APP,
+            datumOdeslani = Timestamp.now()
+        )
+
+        viewModelScope.launch {
+            val isOnline = networkMonitor.refresh()
+            if (isOnline) isBusyFlow.value = true
+            val result = try {
+                portalRepository.addPredavaciProtokol(record, isOnline = isOnline)
+            } finally {
+                isBusyFlow.value = false
+            }
+            result.onSuccess { writeResult ->
+                val savedRecord = record.copy(id = writeResult.docId)
+                val html = HandoverProtocolFormatter.buildHtmlDocument(
+                    record = savedRecord,
+                    template = template,
+                    chipsById = portalDb.cipyById
+                )
+                val subject = HandoverProtocolFormatter.buildEmailSubject(template, savedRecord)
+                val body = HandoverProtocolFormatter.buildEmailBodyText(
+                    record = savedRecord,
+                    template = template,
+                    chipsById = portalDb.cipyById
+                )
+                handoverDraftFlow.value = null
+                handoverPreviewFlow.value = HandoverPreviewPayload(
+                    record = savedRecord,
+                    template = template,
+                    htmlContent = html,
+                    emailSubject = subject,
+                    emailBodyText = body,
+                    autoLaunchEmail = true
+                )
+                if (writeResult.outcome.isQueuedOffline) {
+                    markWriteQueuedOffline()
+                    _events.emit("Protokol uložen (čeká na odeslání po připojení k síti).")
+                } else {
+                    _events.emit("Protokol uložen do Firestore (predavaci_protokoly).")
+                }
+            }.onFailure { err ->
+                _events.emit(err.message ?: "Uložení předávacího protokolu do Firestore se nezdařilo.")
+            }
+        }
+    }
+
+    fun onNfcTagScanned(uidBytes: ByteArray) {
+        if (!authStateFlow.value.isAuthenticated) return
+        val todayKey = currentDateKey()
+        val prefsCount = authManager.getTodayNfcScanCount(todayKey)
+        if (prefsTodayNfcCountFlow.value != prefsCount) {
+            prefsTodayNfcCountFlow.value = prefsCount
+        }
+        val portal = uiState.value.firebasePortal
+        val freshStatus = ServiceAccessResolver.resolveOne(
+            feature = AppServiceFeature.NFC_SCAN,
+            isSignedIn = portal.isSignedIn,
+            isAdmin = portal.isAdmin,
+            registration = portal.myRegistration,
+            policy = portal.globalPolicy,
+            todayNfcScanCount = maxOf(portal.todayNfcScanCount, prefsCount)
+        )
+        if (!freshStatus.allowed) {
+            viewModelScope.launch {
+                _restrictedFeatureEvents.emit(AppServiceFeature.NFC_SCAN)
+                _events.emit("${AppServiceFeature.NFC_SCAN.titleCs}: ${freshStatus.statusLabel}")
+            }
+            return
+        }
+        viewModelScope.launch {
+            val calcResult = NfcUidCalculator.calculateFromBytes(uidBytes)
+            calcResult.onSuccess { calc ->
+                val cleanId = normalizeKartaCislo(calc.calculatedId).ifEmpty { calc.calculatedId }
+                processLookupAndShowPopup(
+                    calculation = calc,
+                    queriedId = cleanId,
+                    source = ScanHistoryEntity.SOURCE_NFC
+                )
+            }.onFailure { err ->
+                _events.emit(err.message ?: "Nepodařilo se přečíst UID čipu.")
+            }
+        }
+    }
+
+    fun onManualLookup(rawInput: String) {
+        if (!checkServiceAllowed(AppServiceFeature.MANUAL_LOOKUP)) return
+        val trimmed = rawInput.trim()
+        if (trimmed.isEmpty()) return
+
+        viewModelScope.launch {
+            val isHexUid = trimmed.contains(":") ||
+                trimmed.any { it in 'a'..'f' || it in 'A'..'F' }
+
+            if (isHexUid) {
+                val hexBytes = NfcUidCalculator.parseHexUid(trimmed)
+                if (hexBytes != null) {
+                    val calcResult = NfcUidCalculator.calculateFromBytes(hexBytes)
+                    calcResult.onSuccess { calc ->
+                        val cleanId = normalizeKartaCislo(calc.calculatedId).ifEmpty { calc.calculatedId }
+                        processLookupAndShowPopup(
+                            calculation = calc,
+                            queriedId = cleanId,
+                            source = ScanHistoryEntity.SOURCE_MANUAL
+                        )
+                    }.onFailure { err ->
+                        _events.emit(err.message ?: "Neplatné UID.")
+                    }
+                } else {
+                    _events.emit("Neplatný formát hex UID.")
+                }
+            } else {
+                val cleanDigits = normalizeKartaCislo(trimmed)
+                if (cleanDigits.isEmpty()) {
+                    _events.emit("Zadejte číselné ID čipu (kartaCislo).")
+                    return@launch
+                }
+                processLookupAndShowPopup(
+                    calculation = null,
+                    queriedId = cleanDigits,
+                    source = ScanHistoryEntity.SOURCE_MANUAL
+                )
+            }
+        }
+    }
+
+    private suspend fun processLookupAndShowPopup(
+        calculation: NfcCalculationResult?,
+        queriedId: String,
+        source: String
+    ) {
+        val now = System.currentTimeMillis()
+        val isFirebaseSignedIn = firebaseUserFlow.value != null
+        val matchedCip: CipDocument?
+        val lookupErr: String?
+        val matchedObyvatel: ObyvatelDocument?
+
+        if (isFirebaseSignedIn) {
+            val isOnline = networkMonitor.refresh()
+            val portalDbSnapshot = uiState.value.portalDb
+            val preloadedCip = portalDbSnapshot.cipyById[queriedId]
+            if (preloadedCip != null &&
+                (!isOnline || portalDbSnapshot.connectionStatus == PortalConnectionStatus.CONNECTED)
+            ) {
+                matchedCip = preloadedCip
+                lookupErr = null
+                matchedObyvatel = preloadedCip.bytId?.let { portalDbSnapshot.obyvateleById[it] }
+            } else {
+                if (isOnline) isBusyFlow.value = true
+                try {
+                    val lookupResult = portalRepository.getCip(queriedId, isOnline = isOnline)
+                    matchedCip = lookupResult.getOrNull() ?: preloadedCip
+                    lookupErr = lookupResult.exceptionOrNull()?.localizedMessage
+                    matchedObyvatel = matchedCip?.bytId?.let { bytId ->
+                        portalDbSnapshot.obyvateleById[bytId]
+                            ?: portalRepository.getObyvatel(bytId, isOnline = isOnline).getOrNull()
+                    }
+                } finally {
+                    isBusyFlow.value = false
+                }
+            }
+        } else {
+            matchedCip = uiState.value.portalDb.cipyById[queriedId]
+            matchedObyvatel = matchedCip?.bytId?.let { uiState.value.portalDb.obyvateleById[it] }
+            lookupErr = if (matchedCip == null) {
+                "Pro ověření čipu v databázi BDS portál se nejprve přihlaste Google účtem."
+            } else {
+                null
+            }
+        }
+
+        val displayTitle = when {
+            matchedCip == null -> null
+            matchedObyvatel != null -> "${matchedObyvatel.cpAndProstorLabel} (${matchedObyvatel.uzivatel})"
+            matchedCip.puvodniOznaceni.isNotBlank() -> matchedCip.puvodniOznaceni
+            else -> "Čip ${matchedCip.kartaCislo}"
+        }
+
+        val summaryFields = buildList {
+            if (matchedCip != null) {
+                add(ChipField("Stav", if (matchedCip.aktivni) "AKTIVNÍ" else "DEAKTIVOVÁN"))
+                add(ChipField("Kategorie", matchedCip.kategorie))
+                add(ChipField("Vchod (č.p.)", matchedCip.cp))
+                if (matchedObyvatel != null) {
+                    add(ChipField("Prostor", matchedObyvatel.prostor))
+                    add(ChipField("Uživatel", matchedObyvatel.uzivatel))
+                } else if (matchedCip.puvodniOznaceni.isNotBlank()) {
+                    add(ChipField("Označení", matchedCip.puvodniOznaceni))
+                }
+            }
+        }
+
+        val historyEntry = ScanHistoryEntity(
+            timestamp = now,
+            rawUidHex = calculation?.rawHexColon ?: "Ruční zadání",
+            reversedUidHex = calculation?.reversedHexSpaced ?: "—",
+            facilityCode = calculation?.facilityCode ?: 0,
+            cardNumber = calculation?.cardNumberPadded ?: "—",
+            calculatedId = queriedId,
+            isMatched = matchedCip != null,
+            matchedDisplayName = displayTitle,
+            matchedFieldsJson = ChipEntity.encodeFieldsJson(summaryFields),
+            scanSource = source
+        )
+
+        withContext(Dispatchers.IO) {
+            repository.logScan(historyEntry)
+        }
+        if (source == ScanHistoryEntity.SOURCE_NFC) {
+            prefsTodayNfcCountFlow.value = authManager.incrementTodayNfcScanCount(currentDateKey())
+        }
+
+        activeScanMetaFlow.value = ActiveScanMeta(
+            queriedId = queriedId,
+            calculation = calculation,
+            scanSource = source,
+            timestamp = now,
+            lookupError = lookupErr
+        )
+    }
+
+    private fun currentDateKey(): String =
+        SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+
+    private fun todayIsoDate(): String = currentDateKey()
+
+    fun saveOrUpdateCip(
+        existingCip: CipDocument?,
+        kartaCislo: String,
+        systemId: Long,
+        bytId: String?,
+        cp: String,
+        puvodniOznaceni: String,
+        kategorie: String,
+        aktivni: Boolean,
+        platnostOd: String,
+        platnostDo: String,
+        poznamka: String,
+        revizeNutna: Boolean
+    ) {
+        if (!checkServiceAllowed(AppServiceFeature.DATABASE_EDIT)) return
+        if (!ensurePortalSignedInForWrite()) return
+        val cleanId = normalizeKartaCislo(kartaCislo)
+        if (cleanId.isEmpty()) {
+            viewModelScope.launch {
+                _events.emit("Číslo čipu (kartaCislo) musí obsahovat číslice.")
+            }
+            return
+        }
+
+        val cleanBytId = bytId?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanCp = cp.trim().ifEmpty { "UNI" }
+        val cleanKat = kategorie.trim().lowercase().ifEmpty {
+            if (cleanBytId != null) CipKategorie.BYT.rawValue else CipKategorie.REZERVA.rawValue
+        }
+
+        viewModelScope.launch {
+            val isOnline = networkMonitor.refresh()
+            if (isOnline) isBusyFlow.value = true
+            val result = try {
+                if (existingCip == null) {
+                    val newCip = CipDocument(
+                        kartaCislo = cleanId,
+                        systemId = systemId,
+                        bytId = cleanBytId,
+                        cp = cleanCp,
+                        puvodniOznaceni = puvodniOznaceni.trim(),
+                        kategorie = cleanKat,
+                        aktivni = aktivni,
+                        platnostOd = platnostOd.trim().ifEmpty { todayIsoDate() },
+                        platnostDo = platnostDo.trim(),
+                        poznamka = poznamka.trim(),
+                        revizeNutna = revizeNutna
+                    )
+                    portalRepository.upsertCipMerge(newCip, isOnline = isOnline)
+                } else {
+                    val changes = linkedMapOf<String, Any?>()
+                    if (existingCip.systemId != systemId) changes["systemId"] = systemId
+                    if (existingCip.bytId != cleanBytId) changes["bytId"] = cleanBytId
+                    if (existingCip.cp != cleanCp) changes["cp"] = cleanCp
+                    if (existingCip.puvodniOznaceni != puvodniOznaceni.trim()) {
+                        changes["puvodniOznaceni"] = puvodniOznaceni.trim()
+                    }
+                    val portal = uiState.value.firebasePortal
+                    if (!existingCip.kategorie.equals(cleanKat, ignoreCase = true)) {
+                        if (!portal.isSignedIn || !portal.isAdmin) {
+                            _events.emit("Změnu kategorie čipu může provést pouze administrátor.")
+                            return@launch
+                        }
+                        changes["kategorie"] = cleanKat
+                    }
+                    if (existingCip.aktivni != aktivni) changes["aktivni"] = aktivni
+                    if (existingCip.platnostOd != platnostOd.trim()) {
+                        changes["platnostOd"] = platnostOd.trim()
+                    }
+                    if (existingCip.platnostDo != platnostDo.trim()) {
+                        changes["platnostDo"] = platnostDo.trim()
+                    }
+                    if (existingCip.poznamka != poznamka.trim()) changes["poznamka"] = poznamka.trim()
+                    if (existingCip.revizeNutna != revizeNutna) changes["revizeNutna"] = revizeNutna
+
+                    if (changes.isEmpty()) {
+                        Result.success(com.example.data.firebase.FirestoreWriteOutcome.COMMITTED)
+                    } else {
+                        portalRepository.updateCipFields(cleanId, changes, isOnline = isOnline)
+                    }
+                }
+            } finally {
+                isBusyFlow.value = false
+            }
+            result.onSuccess { outcome ->
+                if (outcome.isQueuedOffline) {
+                    markWriteQueuedOffline()
+                    _events.emit("Uloženo (čeká na odeslání po připojení k síti).")
+                } else {
+                    _events.emit("Čip $cleanId byl uložen do Firestore (cipy).")
+                }
+            }.onFailure { err ->
+                _events.emit(err.message ?: "Uložení čipu do Firebase se nezdařilo.")
+            }
+        }
+    }
+
+    fun deactivateChipWithDesignation(cip: CipDocument) {
+        if (!checkServiceAllowed(AppServiceFeature.DATABASE_EDIT)) return
+        if (!ensurePortalSignedInForWrite()) return
+        viewModelScope.launch {
+            val isOnline = networkMonitor.refresh()
+            val result = portalRepository.updateCipFields(
+                kartaCislo = cip.kartaCislo,
+                changes = buildDeactivateChipUpdates(),
+                isOnline = isOnline
+            )
+            result.onSuccess { outcome ->
+                if (outcome.isQueuedOffline) {
+                    markWriteQueuedOffline()
+                    _events.emit("Čip ${cip.kartaCislo} deaktivován – uloženo (čeká na odeslání po připojení k síti).")
+                } else {
+                    _events.emit("Čip ${cip.kartaCislo} byl deaktivován.")
+                }
+            }.onFailure { err ->
+                _events.emit(err.message ?: "Deaktivaci čipu se nepodařilo uložit.")
+            }
+        }
+    }
+
+    fun activateChipWithDesignation(cip: CipDocument, obyvatel: ObyvatelDocument?) {
+        if (!checkServiceAllowed(AppServiceFeature.DATABASE_EDIT)) return
+        if (!ensurePortalSignedInForWrite()) return
+        val changes = buildActivateChipUpdates(
+            currentDesignation = cip.puvodniOznaceni,
+            obyvatel = obyvatel,
+            bytId = cip.bytId
+        )
+        viewModelScope.launch {
+            val isOnline = networkMonitor.refresh()
+            val result = portalRepository.updateCipFields(
+                kartaCislo = cip.kartaCislo,
+                changes = changes,
+                isOnline = isOnline
+            )
+            result.onSuccess { outcome ->
+                if (outcome.isQueuedOffline) {
+                    markWriteQueuedOffline()
+                    _events.emit("Čip ${cip.kartaCislo} aktivován – uloženo (čeká na odeslání po připojení k síti).")
+                } else {
+                    _events.emit("Čip ${cip.kartaCislo} byl aktivován.")
+                }
+            }.onFailure { err ->
+                _events.emit(err.message ?: "Aktivaci čipu se nepodařilo uložit.")
+            }
+        }
+    }
+
+    fun changeChipCategory(
+        cip: CipDocument,
+        targetKategorie: CipKategorie,
+        selectedObyvatel: ObyvatelDocument?,
+        customCp: String,
+        customDesignation: String,
+        customAktivni: Boolean
+    ) {
+        val portal = uiState.value.firebasePortal
+        if (!portal.isSignedIn || !portal.isAdmin) {
+            viewModelScope.launch {
+                _events.emit("Změnu kategorie čipu může provést pouze přihlášený administrátor.")
+            }
+            return
+        }
+        val changes = try {
+            buildChangeChipCategoryUpdates(
+                cip = cip,
+                targetKategorie = targetKategorie,
+                selectedObyvatel = selectedObyvatel,
+                customCp = customCp,
+                customDesignation = customDesignation,
+                customAktivni = customAktivni
+            )
+        } catch (e: IllegalArgumentException) {
+            viewModelScope.launch {
+                _events.emit(e.message ?: "Neplatné údaje pro změnu kategorie.")
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            val isOnline = networkMonitor.refresh()
+            val result = portalRepository.updateCipFields(
+                kartaCislo = cip.kartaCislo,
+                changes = changes,
+                isOnline = isOnline
+            )
+            result.onSuccess { outcome ->
+                if (outcome.isQueuedOffline) {
+                    markWriteQueuedOffline()
+                    _events.emit(
+                        "Kategorie čipu ${cip.kartaCislo} změněna na ${targetKategorie.labelCs} – uloženo (čeká na odeslání po připojení k síti)."
+                    )
+                } else {
+                    _events.emit(
+                        "Kategorie čipu ${cip.kartaCislo} byla změněna na ${targetKategorie.labelCs}."
+                    )
+                }
+            }.onFailure { err ->
+                _events.emit(err.message ?: "Změnu kategorie čipu se nepodařilo uložit.")
+            }
+        }
+    }
+
+    fun deleteChip(kartaCislo: String) {
+        if (!checkServiceAllowed(AppServiceFeature.DATABASE_EDIT)) return
+        if (!ensurePortalSignedInForWrite()) return
+        viewModelScope.launch {
+            val isOnline = networkMonitor.refresh()
+            val result = portalRepository.deleteCip(kartaCislo, isOnline = isOnline)
+            result.onSuccess { outcome ->
+                if (outcome.isQueuedOffline) {
+                    markWriteQueuedOffline()
+                    _events.emit("Čip $kartaCislo smazán – uloženo (čeká na odeslání po připojení k síti).")
+                } else {
+                    _events.emit("Čip $kartaCislo byl odstraněn z databáze.")
+                }
+            }.onFailure { err ->
+                _events.emit(err.message ?: "Odstranění čipu se nezdařilo.")
+            }
+        }
+    }
+
+    fun clearHistory() {
+        if (!checkServiceAllowed(AppServiceFeature.FULL_HISTORY)) return
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                repository.clearHistory()
+            }
+            _events.emit("Historie skenování byla vymazána.")
+        }
+    }
+
+    fun prepareExcelImport(uri: Uri) {
+        if (!checkServiceAllowed(AppServiceFeature.EXCEL_IMPORT)) return
+        viewModelScope.launch {
+            isBusyFlow.value = true
+            val result = try {
+                val fileName = resolveFileName(uri) ?: "seznam.xlsx"
+                withContext(Dispatchers.IO) {
+                    getApplication<Application>().contentResolver.openInputStream(uri)?.use { stream ->
+                        SpreadsheetCodec.parseFile(stream, fileName)
+                    } ?: Result.failure(IllegalStateException("Soubor se nepodařilo otevřít."))
+                }
+            } finally {
+                isBusyFlow.value = false
+            }
+
+            result.onSuccess { table ->
+                if (table.rows.isEmpty()) {
+                    _events.emit("Tabulka neobsahuje žádné datové řádky k importu.")
+                } else {
+                    pendingImportFlow.value = table
+                }
+            }.onFailure { err ->
+                _events.emit(err.message ?: "Chyba při čtení souboru.")
+            }
+        }
+    }
+
+    fun cancelExcelImport() {
+        pendingImportFlow.value = null
+    }
+
+    private fun ensurePortalSignedInForWrite(): Boolean {
+        if (firebaseUserFlow.value != null) return true
+        viewModelScope.launch {
+            _events.emit("Pro zápis do sdílené databáze se nejprve přihlaste Google účtem.")
+        }
+        return false
+    }
+
+    fun confirmExcelImport(mapping: ImportColumnMapping) {
+        if (!checkServiceAllowed(AppServiceFeature.EXCEL_IMPORT)) return
+        if (!ensurePortalSignedInForWrite()) return
+        val table = pendingImportFlow.value ?: return
+        pendingImportFlow.value = null
+
+        viewModelScope.launch {
+            isBusyFlow.value = true
+            var skipped = 0
+            val cipyToMerge = mutableListOf<CipDocument>()
+            val headersLower = table.headers.map { it.trim().lowercase() }
+
+            fun findCol(vararg candidates: String): Int =
+                headersLower.indexOfFirst { h -> candidates.any { c -> h == c || h.contains(c) } }
+
+            val cpCol = findCol("cp", "č.p.", "vchod")
+            val bytIdCol = findCol("bytid", "byt_id")
+            val kategorieCol = findCol("kategorie")
+            val aktivniCol = findCol("aktivni", "aktivní", "stav")
+            val poznamkaCol = findCol("poznamka", "poznámka")
+            val platnostOdCol = findCol("platnostod", "platnost od")
+            val platnostDoCol = findCol("platnostdo", "platnost do")
+
+            val today = todayIsoDate()
+            table.rows.forEach { row ->
+                val rawId = row.getOrElse(mapping.idColumnIndex) { "" }
+                val cleanId = normalizeKartaCislo(rawId)
+                if (cleanId.isEmpty()) {
+                    skipped++
+                    return@forEach
+                }
+                val rawName = row.getOrElse(mapping.nameColumnIndex) { "" }.trim()
+                val cpVal = if (cpCol >= 0) row.getOrElse(cpCol) { "" }.trim().ifEmpty { "UNI" } else "UNI"
+                val bytIdVal = if (bytIdCol >= 0) row.getOrElse(bytIdCol) { "" }.trim().takeIf { it.isNotEmpty() } else null
+                val katVal = if (kategorieCol >= 0) {
+                    row.getOrElse(kategorieCol) { "" }.trim().lowercase()
+                } else {
+                    if (bytIdVal != null) CipKategorie.BYT.rawValue else CipKategorie.REZERVA.rawValue
+                }
+                val aktivniVal = if (aktivniCol >= 0) {
+                    val raw = row.getOrElse(aktivniCol) { "" }.trim().lowercase()
+                    raw != "false" && raw != "0" && raw != "ne" && raw != "neaktivní"
+                } else {
+                    true
+                }
+                val poznamkaVal = if (poznamkaCol >= 0) row.getOrElse(poznamkaCol) { "" }.trim() else ""
+                val odVal = if (platnostOdCol >= 0) row.getOrElse(platnostOdCol) { "" }.trim().ifEmpty { today } else today
+                val doVal = if (platnostDoCol >= 0) row.getOrElse(platnostDoCol) { "" }.trim() else ""
+
+                cipyToMerge.add(
+                    CipDocument(
+                        kartaCislo = cleanId,
+                        systemId = 0L,
+                        bytId = bytIdVal,
+                        cp = cpVal,
+                        puvodniOznaceni = rawName,
+                        kategorie = katVal.ifEmpty { CipKategorie.REZERVA.rawValue },
+                        aktivni = aktivniVal,
+                        platnostOd = odVal,
+                        platnostDo = doVal,
+                        poznamka = poznamkaVal,
+                        revizeNutna = false
+                    )
+                )
+            }
+
+            val isOnline = networkMonitor.refresh()
+            val importRes = try {
+                portalRepository.importCipyMergeBatch(cipyToMerge, isOnline = isOnline)
+            } finally {
+                isBusyFlow.value = false
+            }
+            importRes.onSuccess { (count, outcome) ->
+                val skippedMsg = if (skipped > 0) " (přeskočeno neplatných řádků: $skipped)" else ""
+                if (outcome.isQueuedOffline) {
+                    markWriteQueuedOffline()
+                    _events.emit("Sloučeno $count záznamů$skippedMsg – uloženo (čeká na odeslání po připojení k síti).")
+                } else {
+                    _events.emit("Sloučeno do Firestore (cipy): $count záznamů$skippedMsg.")
+                }
+            }.onFailure { err ->
+                _events.emit(err.message ?: "Import do Firestore se nezdařil.")
+            }
+        }
+    }
+
+    fun exportDatabase(uri: Uri, asXlsx: Boolean) {
+        if (!checkServiceAllowed(AppServiceFeature.EXCEL_EXPORT)) return
+        viewModelScope.launch {
+            isBusyFlow.value = true
+            val portalDb = uiState.value.portalDb
+            val result = try {
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        val headers = listOf(
+                            "kartaCislo",
+                            "aktivni",
+                            "kategorie",
+                            "cp",
+                            "bytId",
+                            "prostor",
+                            "uzivatel",
+                            "telefon",
+                            "puvodniOznaceni",
+                            "platnostOd",
+                            "platnostDo",
+                            "revizeNutna",
+                            "poznamka"
+                        )
+                        val rows = portalDb.cipy.map { cip ->
+                            val res = cip.bytId?.let { portalDb.obyvateleById[it] }
+                            listOf(
+                                cip.kartaCislo,
+                                if (cip.aktivni) "true" else "false",
+                                cip.kategorie,
+                                cip.cp,
+                                cip.bytId.orEmpty(),
+                                res?.prostor.orEmpty(),
+                                res?.uzivatel.orEmpty(),
+                                res?.telefon.orEmpty(),
+                                cip.puvodniOznaceni,
+                                cip.platnostOd,
+                                cip.platnostDo,
+                                if (cip.revizeNutna) "true" else "false",
+                                cip.poznamka
+                            )
+                        }
+
+                        getApplication<Application>().contentResolver.openOutputStream(uri)?.use { out ->
+                            if (asXlsx) {
+                                SpreadsheetCodec.writeXlsx(out, "cipy", headers, rows)
+                            } else {
+                                SpreadsheetCodec.writeCsv(out, headers, rows)
+                            }
+                        } ?: throw IllegalStateException("Nepodařilo se zapsat do souboru.")
+                    }
+                }
+            } finally {
+                isBusyFlow.value = false
+            }
+            result.onSuccess {
+                _events.emit("Databáze čipů byla exportována.")
+            }.onFailure { err ->
+                _events.emit(err.message ?: "Export databáze se nezdařil.")
+            }
+        }
+    }
+
+    fun exportHistory(uri: Uri, asXlsx: Boolean) {
+        if (!checkServiceAllowed(AppServiceFeature.EXCEL_EXPORT)) return
+        viewModelScope.launch {
+            isBusyFlow.value = true
+            val result = try {
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        val history = uiState.value.history
+                        val dateFormat = SimpleDateFormat("dd.MM.yyyy HH:mm:ss", Locale.forLanguageTag("cs-CZ"))
+                        val headers = listOf(
+                            "Datum a čas",
+                            "Zdroj",
+                            "Číslo čipu (kartaCislo)",
+                            "Stav",
+                            "Byt / Uživatel",
+                            "Další údaje"
+                        )
+                        val rows = history.map { item ->
+                            val details = item.parsedFields().joinToString(" | ") { "${it.key}: ${it.value}" }
+                            listOf(
+                                dateFormat.format(Date(item.timestamp)),
+                                item.scanSource,
+                                item.calculatedId,
+                                if (item.isMatched) "Nalezeno" else "Nenalezeno",
+                                item.matchedDisplayName ?: "",
+                                details
+                            )
+                        }
+
+                        getApplication<Application>().contentResolver.openOutputStream(uri)?.use { out ->
+                            if (asXlsx) {
+                                SpreadsheetCodec.writeXlsx(out, "Historie skenování", headers, rows)
+                            } else {
+                                SpreadsheetCodec.writeCsv(out, headers, rows)
+                            }
+                        } ?: throw IllegalStateException("Nepodařilo se zapsat do souboru.")
+                    }
+                }
+            } finally {
+                isBusyFlow.value = false
+            }
+            result.onSuccess {
+                _events.emit("Historie skenování byla exportována.")
+            }.onFailure { err ->
+                _events.emit(err.message ?: "Export historie se nezdařil.")
+            }
+        }
+    }
+
+    fun exportTemplateXlsx(uri: Uri) {
+        if (!checkServiceAllowed(AppServiceFeature.EXCEL_EXPORT)) return
+        viewModelScope.launch {
+            isBusyFlow.value = true
+            val result = try {
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        val headers = listOf(
+                            "kartaCislo",
+                            "puvodniOznaceni",
+                            "cp",
+                            "bytId",
+                            "kategorie",
+                            "aktivni",
+                            "platnostOd",
+                            "platnostDo",
+                            "poznamka"
+                        )
+                        getApplication<Application>().contentResolver.openOutputStream(uri)?.use { out ->
+                            SpreadsheetCodec.writeXlsx(out, "cipy", headers, emptyList())
+                        } ?: throw IllegalStateException("Nepodařilo se zapsat šablonu.")
+                    }
+                }
+            } finally {
+                isBusyFlow.value = false
+            }
+            result.onSuccess {
+                _events.emit("Šablona pro kolekci cipy (.xlsx) byla uložena.")
+            }.onFailure { err ->
+                _events.emit(err.message ?: "Uložení šablony se nezdařilo.")
+            }
+        }
+    }
+
+    fun guessImportColumns(headers: List<String>): Pair<Int, Int> {
+        val idIdx = ColumnAutoDetector.guessIdColumn(headers)
+        val nameIdx = ColumnAutoDetector.guessNameColumn(headers, idIdx)
+        return idIdx to nameIdx
+    }
+
+    private fun resolveFileName(uri: Uri): String? {
+        val resolver = getApplication<Application>().contentResolver
+        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) return cursor.getString(idx)
+            }
+        }
+        return uri.lastPathSegment
+    }
+
+    private fun unwrapFirestoreException(error: Throwable): FirebaseFirestoreException? =
+        generateSequence(error) { it.cause }
+            .filterIsInstance<FirebaseFirestoreException>()
+            .firstOrNull()
+
+    private fun markWriteQueuedOffline() {
+        queuedWritePendingFlow.value = true
+        pendingWritesMonitorJob?.cancel()
+        pendingWritesMonitorJob = viewModelScope.launch {
+            portalRepository.awaitPendingWrites()
+            queuedWritePendingFlow.value = false
+        }
+    }
+
+    override fun onCleared() {
+        networkMonitor.stop()
+        super.onCleared()
+    }
+
+    private data class FilterControlsSnapshot(
+        val searchQuery: String,
+        val viewMode: DatabaseViewMode,
+        val cpFilter: String,
+        val chipStatusFilter: ChipStatusFilter,
+        val historyFilter: HistoryFilter
+    )
+
+    private data class DialogSnapshot(
+        val nfcStatus: NfcHardwareStatus,
+        val scanPopup: ScanPopupState?,
+        val residentPopup: ResidentPopupState?,
+        val handoverDraft: HandoverProtocolDraft?,
+        val handoverPreview: HandoverPreviewPayload?,
+        val pendingImport: ParsedTable?,
+        val isBusy: Boolean
+    )
+
+    companion object {
+        private const val TAG = "MainViewModel"
+
+        fun factory(application: Application): ViewModelProvider.Factory = viewModelFactory {
+            initializer {
+                val regDatabaseId = application.getString(R.string.firestore_database_id)
+                val regDb = FirebaseFirestore.getInstance(regDatabaseId)
+                FirestoreOfflineSupport.ensurePersistentCache(regDb, "bds-registration-db")
+
+                val portalDb = FirebaseFirestore.getInstance(
+                    PortalDatabaseUiState.BDS_PORTAL_DATABASE_NAME
+                )
+                FirestoreOfflineSupport.ensurePersistentCache(
+                    portalDb,
+                    PortalDatabaseUiState.BDS_PORTAL_DATABASE_NAME
+                )
+
+                MainViewModel(
+                    application = application,
+                    firebaseRepository = FirebaseRegistrationRepository(regDb),
+                    portalRepository = BdsPortalRepository(
+                        db = portalDb,
+                        databaseName = PortalDatabaseUiState.BDS_PORTAL_DATABASE_NAME
+                    )
+                )
+            }
+        }
+    }
+}

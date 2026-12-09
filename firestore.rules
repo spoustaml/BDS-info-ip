@@ -1,0 +1,409 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- GLOBAL HELPERS ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isBootstrappedAdmin() {
+      return isSignedIn() &&
+             request.auth.token.email_verified == true &&
+             request.auth.token.email == 'spoustaml@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() ||
+             (isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    // --- SCHEMA VALIDATION HELPERS ---
+    function isValidServicesMap(services) {
+      return services is map &&
+             services.keys().hasAll([
+               'nfcScan',
+               'excelImport',
+               'excelExport',
+               'databaseEdit',
+               'manualLookup',
+               'fullHistory'
+             ]) &&
+             services.keys().hasOnly([
+               'nfcScan',
+               'excelImport',
+               'excelExport',
+               'databaseEdit',
+               'manualLookup',
+               'fullHistory'
+             ]) &&
+             services.nfcScan is bool &&
+             services.excelImport is bool &&
+             services.excelExport is bool &&
+             services.databaseEdit is bool &&
+             services.manualLookup is bool &&
+             services.fullHistory is bool;
+    }
+
+    function hasAllServicesDisabled(services) {
+      return services.nfcScan == false &&
+             services.excelImport == false &&
+             services.excelExport == false &&
+             services.databaseEdit == false &&
+             services.manualLookup == false &&
+             services.fullHistory == false;
+    }
+
+    function isValidUserRegistration(data, userId) {
+      return data.userId is string &&
+             data.userId == userId &&
+             data.userId.size() >= 1 &&
+             data.userId.size() <= 128 &&
+             data.fullName is string &&
+             data.fullName.size() >= 2 &&
+             data.fullName.size() <= 100 &&
+             data.email is string &&
+             data.email.size() >= 3 &&
+             data.email.size() <= 150 &&
+             data.organization is string &&
+             data.organization.size() <= 120 &&
+             data.phone is string &&
+             data.phone.size() <= 40 &&
+             data.accountStatus is string &&
+             data.accountStatus in ['pending', 'approved', 'suspended'] &&
+             data.role is string &&
+             data.role in ['user', 'admin'] &&
+             isValidServicesMap(data.services) &&
+             data.createdAt is timestamp &&
+             data.createdAt <= request.time &&
+             data.updatedAt is timestamp &&
+             data.updatedAt <= request.time;
+    }
+
+    function isValidServicePolicy(data) {
+      return data.keys().hasAll([
+               'openAccessInitialBuild',
+               'requireRegNfcScan',
+               'requireRegExcelImport',
+               'requireRegExcelExport',
+               'requireRegDatabaseEdit',
+               'requireRegManualLookup',
+               'requireRegFullHistory',
+               'updatedBy',
+               'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'openAccessInitialBuild',
+               'requireRegNfcScan',
+               'requireRegExcelImport',
+               'requireRegExcelExport',
+               'requireRegDatabaseEdit',
+               'requireRegManualLookup',
+               'requireRegFullHistory',
+               'updatedBy',
+               'updatedAt'
+             ]) &&
+             data.openAccessInitialBuild is bool &&
+             data.requireRegNfcScan is bool &&
+             data.requireRegExcelImport is bool &&
+             data.requireRegExcelExport is bool &&
+             data.requireRegDatabaseEdit is bool &&
+             data.requireRegManualLookup is bool &&
+             data.requireRegFullHistory is bool &&
+             data.updatedBy is string &&
+             data.updatedBy.size() >= 1 &&
+             data.updatedBy.size() <= 128 &&
+             data.updatedAt is timestamp &&
+             data.updatedAt <= request.time;
+    }
+
+    function isValidAdminEntry(data, adminId) {
+      return data.keys().hasAll(['userId', 'email', 'createdAt']) &&
+             data.keys().hasOnly(['userId', 'email', 'createdAt']) &&
+             data.userId is string &&
+             data.userId == adminId &&
+             data.userId.size() >= 1 &&
+             data.userId.size() <= 128 &&
+             data.email is string &&
+             data.email.size() >= 3 &&
+             data.email.size() <= 150 &&
+             data.createdAt is timestamp &&
+             data.createdAt <= request.time;
+    }
+
+    // --- COLLECTIONS ---
+
+    // Registered users and their granular service permissions
+    match /users/{userId} {
+      allow get: if isSignedIn() &&
+                    isValidId(userId) &&
+                    (request.auth.uid == userId || isAdmin());
+
+      // Zero get()/exists() inside allow list (denormalized userId or verified bootstrapped admin claim)
+      allow list: if isSignedIn() &&
+                     (resource.data.userId == request.auth.uid || isBootstrappedAdmin());
+
+      allow create: if isSignedIn() &&
+                       isValidId(userId) &&
+                       isValidUserRegistration(incoming(), userId) &&
+                       incoming().keys().hasAll([
+                         'userId',
+                         'fullName',
+                         'email',
+                         'organization',
+                         'phone',
+                         'accountStatus',
+                         'role',
+                         'services',
+                         'createdAt',
+                         'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId',
+                         'fullName',
+                         'email',
+                         'organization',
+                         'phone',
+                         'accountStatus',
+                         'role',
+                         'services',
+                         'createdAt',
+                         'updatedAt'
+                       ]) &&
+                       (
+                         isAdmin() ||
+                         (
+                           request.auth.uid == userId &&
+                           incoming().accountStatus == 'pending' &&
+                           incoming().role == 'user' &&
+                           hasAllServicesDisabled(incoming().services)
+                         )
+                       );
+
+      allow update: if isSignedIn() &&
+                       isValidId(userId) &&
+                       isValidUserRegistration(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       (
+                         // Tier 1: Admin approves/suspends and manages user's services
+                         (
+                           isAdmin() &&
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'fullName',
+                             'email',
+                             'organization',
+                             'phone',
+                             'accountStatus',
+                             'role',
+                             'services',
+                             'updatedAt'
+                           ])
+                         ) ||
+                         // Tier 2: Owner updates contact info only (cannot self-approve, change role, or unlock services)
+                         (
+                           request.auth.uid == userId &&
+                           existing().accountStatus != 'suspended' &&
+                           incoming().accountStatus == existing().accountStatus &&
+                           incoming().role == existing().role &&
+                           incoming().services == existing().services &&
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'fullName',
+                             'email',
+                             'organization',
+                             'phone',
+                             'updatedAt'
+                           ])
+                         )
+                       );
+
+      allow delete: if isSignedIn() &&
+                       isValidId(userId) &&
+                       (
+                         isAdmin() ||
+                         (request.auth.uid == userId && existing().accountStatus == 'pending')
+                       );
+    }
+
+    // Global service-enabling policy (single document: service_policy)
+    match /app_config/{configId} {
+      allow get: if isSignedIn() && configId == 'service_policy';
+      allow list: if false;
+
+      allow create: if isSignedIn() &&
+                       configId == 'service_policy' &&
+                       isValidServicePolicy(incoming()) &&
+                       incoming().updatedBy == request.auth.uid &&
+                       isAdmin();
+
+      allow update: if isSignedIn() &&
+                       configId == 'service_policy' &&
+                       isValidServicePolicy(incoming()) &&
+                       incoming().updatedBy == request.auth.uid &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'openAccessInitialBuild',
+                         'requireRegNfcScan',
+                         'requireRegExcelImport',
+                         'requireRegExcelExport',
+                         'requireRegDatabaseEdit',
+                         'requireRegManualLookup',
+                         'requireRegFullHistory',
+                         'updatedBy',
+                         'updatedAt'
+                       ]) &&
+                       isAdmin();
+
+      allow delete: if false;
+    }
+
+    // Admin registry
+    match /admins/{adminId} {
+      allow get: if isSignedIn() &&
+                    isValidId(adminId) &&
+                    (request.auth.uid == adminId || isBootstrappedAdmin());
+      allow list: if false;
+
+      allow create, update: if isSignedIn() &&
+                               isValidId(adminId) &&
+                               isBootstrappedAdmin() &&
+                               isValidAdminEntry(incoming(), adminId);
+
+      allow delete: if isSignedIn() && isValidId(adminId) && isBootstrappedAdmin();
+    }
+
+    // --- SHARED BDS PORTAL COLLECTIONS (cipy, obyvatele, nastaveni, predavaci_protokoly) ---
+
+    function isValidCipDoc(data, kartaCislo) {
+      return data.kartaCislo is string &&
+             data.kartaCislo == kartaCislo &&
+             data.cp is string &&
+             data.cp.size() >= 1 &&
+             data.cp.size() <= 16 &&
+             data.kategorie is string &&
+             data.kategorie in ['byt', 'nebyt', 'servis', 'rezerva', 'ostatni'] &&
+             data.aktivni is bool &&
+             (!('bytId' in data) || data.bytId == null || data.bytId is string) &&
+             (!('systemId' in data) || data.systemId is number) &&
+             (!('puvodniOznaceni' in data) || data.puvodniOznaceni is string) &&
+             (!('platnostOd' in data) || data.platnostOd is string) &&
+             (!('platnostDo' in data) || data.platnostDo is string) &&
+             (!('poznamka' in data) || data.poznamka is string) &&
+             (!('revizeNutna' in data) || data.revizeNutna is bool) &&
+             (!('updatedAt' in data) || (data.updatedAt is timestamp && data.updatedAt <= request.time));
+    }
+
+    function isValidPredavaciProtokol(data) {
+      return data.keys().hasAll([
+               'nazevProtokolu',
+               'bytId',
+               'cp',
+               'prostor',
+               'uzivatel',
+               'emailPrijemce',
+               'predaneCipy',
+               'typUkonu',
+               'poznamka',
+               'odeslanoZ',
+               'datumOdeslani'
+             ]) &&
+             data.keys().hasOnly([
+               'nazevProtokolu',
+               'bytId',
+               'cp',
+               'prostor',
+               'uzivatel',
+               'emailPrijemce',
+               'predaneCipy',
+               'typUkonu',
+               'poznamka',
+               'odeslanoZ',
+               'datumOdeslani'
+             ]) &&
+             data.nazevProtokolu is string &&
+             data.nazevProtokolu.size() >= 1 &&
+             data.nazevProtokolu.size() <= 200 &&
+             data.bytId is string &&
+             data.bytId.size() <= 128 &&
+             data.cp is string &&
+             data.cp.size() <= 32 &&
+             data.prostor is string &&
+             data.prostor.size() <= 128 &&
+             data.uzivatel is string &&
+             data.uzivatel.size() <= 150 &&
+             data.emailPrijemce is string &&
+             data.emailPrijemce.size() <= 150 &&
+             data.predaneCipy is list &&
+             data.predaneCipy.size() >= 1 &&
+             data.predaneCipy.size() <= 200 &&
+             data.typUkonu is string &&
+             data.typUkonu in ['predani', 'vraceni'] &&
+             data.poznamka is string &&
+             data.poznamka.size() <= 2000 &&
+             data.odeslanoZ is string &&
+             data.odeslanoZ in ['BDS INFO čip', 'BDS portál'] &&
+             data.datumOdeslani is timestamp &&
+             data.datumOdeslani <= request.time;
+    }
+
+    match /cipy/{kartaCislo} {
+      allow get, list: if isSignedIn();
+      allow create: if isSignedIn() &&
+                       isValidId(kartaCislo) &&
+                       isValidCipDoc(incoming(), kartaCislo);
+      allow update: if isSignedIn() &&
+                       isValidId(kartaCislo) &&
+                       incoming().kartaCislo == existing().kartaCislo &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'systemId',
+                         'bytId',
+                         'cp',
+                         'puvodniOznaceni',
+                         'kategorie',
+                         'aktivni',
+                         'platnostOd',
+                         'platnostDo',
+                         'poznamka',
+                         'revizeNutna',
+                         'updatedAt'
+                       ]) &&
+                       isValidCipDoc(incoming(), kartaCislo);
+      allow delete: if isSignedIn() && isAdmin();
+    }
+
+    match /obyvatele/{bytId} {
+      allow get, list: if isSignedIn();
+      allow write: if false;
+    }
+
+    match /nastaveni/{configDocId} {
+      allow get, list: if isSignedIn();
+      allow write: if false;
+    }
+
+    match /predavaci_protokoly/{protokolId} {
+      allow get, list: if isSignedIn();
+      allow create: if isSignedIn() &&
+                       isValidId(protokolId) &&
+                       isValidPredavaciProtokol(incoming());
+      allow update, delete: if false;
+    }
+  }
+}

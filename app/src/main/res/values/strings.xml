@@ -1,0 +1,50 @@
+<resources>
+    <string name="app_name">BDS - Info čip</string>
+
+    <!-- Navigation -->
+    <string name="nav_scanner">Skenování</string>
+    <string name="nav_database">Databáze</string>
+    <string name="nav_history">Historie</string>
+
+    <!-- Scanner -->
+    <string name="scanner_title">BDS - Info čip</string>
+    <string name="scanner_subtitle">Čtečka přístupových čipů a správa záznamů</string>
+    <string name="nfc_ready_title">Čtečka NFC je připravena</string>
+    <string name="nfc_ready_desc">Přiložte NFC čip nebo kartu k zadní straně telefonu</string>
+    <string name="nfc_disabled_title">NFC je vypnuté</string>
+    <string name="nfc_disabled_desc">Zapněte NFC v nastavení systému pro čtení čipů</string>
+    <string name="nfc_unsupported_title">Zařízení nemá NFC modul</string>
+    <string name="nfc_unsupported_desc">Můžete prohlížet databázi obyvatel a vyhledávat čipy ručně</string>
+    <string name="action_open_nfc_settings">Zapnout NFC</string>
+    <string name="action_manual_lookup">Ruční zadání ID</string>
+    <string name="stat_total_chips">Čipů v databázi</string>
+    <string name="stat_scans_today">Skenů dnes</string>
+    <string name="last_scan_label">Posledních 5 záznamů</string>
+    <string name="no_scans_yet">Zatím neproběhlo žádné skenování</string>
+
+    <!-- Database -->
+    <string name="database_title">Databáze BDS portál</string>
+    <string name="search_chips_hint">Hledat podle čísla čipu, bytu nebo jména…</string>
+    <string name="action_import_excel">Import Excel</string>
+    <string name="action_export_data">Exportovat</string>
+    <string name="action_add_chip">Přidat čip</string>
+    <string name="empty_database_title">Žádné čipy v databázi</string>
+    <string name="empty_database_desc">V kolekci cipy nebyly nalezeny žádné záznamy. Přidejte čip nebo importujte seznam z Excelu.</string>
+    <string name="action_download_template">Uložit vzorový Excel (.xlsx)</string>
+
+    <!-- History -->
+    <string name="history_title">Historie a export</string>
+    <string name="filter_all">Vše</string>
+    <string name="filter_matched">Nalezené</string>
+    <string name="filter_unmatched">Nenalezené</string>
+    <string name="empty_history_title">Historie skenování je prázdná</string>
+    <string name="empty_history_desc">Po přiložení NFC čipu nebo ručním ověření se zde zobrazí každý záznam.</string>
+
+    <!-- Scan Result Modal -->
+    <string name="scan_matched_badge">Záznam nalezen v databázi</string>
+    <string name="scan_unmatched_badge">Čip nenalezen v databázi</string>
+    <string name="label_calculated_id">Výsledné ID čipu</string>
+    <string name="action_close">Zavřít</string>
+    <string name="action_add_to_db">Přidat do databáze</string>
+    <string name="action_edit_record">Upravit záznam</string>
+</resources>

@@ -1,0 +1,246 @@
+{
+  "entities": {
+    "UserRegistration": {
+      "title": "UserRegistration",
+      "description": "Registrace uživatele aplikace BDS - Info čip a jeho přiřazená oprávnění ke službám.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "UID přihlášeného uživatele z Firebase Auth (shodné s ID dokumentu)."
+        },
+        "fullName": {
+          "type": "string",
+          "description": "Jméno a příjmení uživatele."
+        },
+        "email": {
+          "type": "string",
+          "description": "E-mailová adresa uživatele."
+        },
+        "organization": {
+          "type": "string",
+          "description": "Firma nebo středisko uživatele."
+        },
+        "phone": {
+          "type": "string",
+          "description": "Kontaktní telefonní číslo."
+        },
+        "accountStatus": {
+          "type": "string",
+          "enum": ["pending", "approved", "suspended"],
+          "description": "Stav schválení registrace správcem."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["user", "admin"],
+          "description": "Role účtu (uživatel při registraci vždy 'user')."
+        },
+        "services": {
+          "type": "object",
+          "description": "Mapa povolených služeb (nfcScan, excelImport, excelExport, databaseEdit, manualLookup, fullHistory)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Čas vytvoření registrace (FieldValue.serverTimestamp())."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Čas poslední úpravy registrace (FieldValue.serverTimestamp())."
+        }
+      },
+      "required": [
+        "userId",
+        "fullName",
+        "email",
+        "organization",
+        "phone",
+        "accountStatus",
+        "role",
+        "services",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ServicePolicy": {
+      "title": "ServicePolicy",
+      "description": "Globální konfigurace systému pro povolování služeb aplikace BDS - Info čip.",
+      "type": "object",
+      "properties": {
+        "openAccessInitialBuild": {
+          "type": "boolean",
+          "description": "Prvotní otevřený režim: všechny funkce dostupné bez registrace."
+        },
+        "requireRegNfcScan": {
+          "type": "boolean",
+          "description": "Vyžadovat schválenou registraci a povolení pro NFC skenování."
+        },
+        "requireRegExcelImport": {
+          "type": "boolean",
+          "description": "Vyžadovat schválenou registraci a povolení pro import Excel/CSV."
+        },
+        "requireRegExcelExport": {
+          "type": "boolean",
+          "description": "Vyžadovat schválenou registraci a povolení pro export dat."
+        },
+        "requireRegDatabaseEdit": {
+          "type": "boolean",
+          "description": "Vyžadovat schválenou registraci a povolení pro úpravy databáze."
+        },
+        "requireRegManualLookup": {
+          "type": "boolean",
+          "description": "Vyžadovat schválenou registraci a povolení pro ruční test UID."
+        },
+        "requireRegFullHistory": {
+          "type": "boolean",
+          "description": "Vyžadovat schválenou registraci a povolení pro plnou historii."
+        },
+        "updatedBy": {
+          "type": "string",
+          "description": "UID správce, který politiku naposledy upravil."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Čas poslední úpravy globální politiky (FieldValue.serverTimestamp())."
+        }
+      },
+      "required": [
+        "openAccessInitialBuild",
+        "requireRegNfcScan",
+        "requireRegExcelImport",
+        "requireRegExcelExport",
+        "requireRegDatabaseEdit",
+        "requireRegManualLookup",
+        "requireRegFullHistory",
+        "updatedBy",
+        "updatedAt"
+      ]
+    },
+    "AdminEntry": {
+      "title": "AdminEntry",
+      "description": "Záznam pověřeného správce systému povolování služeb.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "UID správce."
+        },
+        "email": {
+          "type": "string",
+          "description": "E-mail správce."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Čas přidání správce (FieldValue.serverTimestamp())."
+        }
+      },
+      "required": ["userId", "email", "createdAt"]
+    },
+    "CipRecord": {
+      "title": "CipRecord",
+      "description": "Přístupový čip/karta ve sdílené kolekci cipy projektu bds-portal-b2278.",
+      "type": "object",
+      "properties": {
+        "kartaCislo": { "type": "string" },
+        "systemId": { "type": "number" },
+        "bytId": { "type": ["string", "null"] },
+        "cp": { "type": "string" },
+        "puvodniOznaceni": { "type": "string" },
+        "kategorie": { "type": "string", "enum": ["byt", "nebyt", "servis", "rezerva", "ostatni"] },
+        "aktivni": { "type": "boolean" },
+        "platnostOd": { "type": "string" },
+        "platnostDo": { "type": "string" },
+        "poznamka": { "type": "string" },
+        "revizeNutna": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["kartaCislo", "cp", "kategorie", "aktivni"]
+    },
+    "ObyvatelRecord": {
+      "title": "ObyvatelRecord",
+      "description": "Bytový nebo nebytový prostor a jeho obyvatel ve sdílené kolekci obyvatele projektu bds-portal-b2278.",
+      "type": "object",
+      "properties": {
+        "bytId": { "type": "string" },
+        "cp": { "type": "string" },
+        "prostor": { "type": "string" },
+        "typProstoru": { "type": "string", "enum": ["byt", "nebyt"] },
+        "cisloProstoru": { "type": "number" },
+        "uzivatel": { "type": "string" },
+        "vztah": { "type": "string" },
+        "podlazi": { "type": ["number", "null"] },
+        "telefon": { "type": "string" },
+        "dalsiTelefony": { "type": "array", "items": { "type": "string" } },
+        "email": { "type": "string" },
+        "pocetOsob": { "type": ["number", "null"] }
+      },
+      "required": ["bytId", "cp", "prostor", "typProstoru"]
+    },
+    "PredavaciFormularTemplate": {
+      "title": "PredavaciFormularTemplate",
+      "description": "Sdílená konfigurace a vzhled formuláře předávacího protokolu (nastaveni/predavaci_formular).",
+      "type": "object",
+      "properties": {
+        "nazev": { "type": "string" },
+        "hlavickaOrganizace": { "type": "string" },
+        "textProhlaseni": { "type": "string" },
+        "predmetEmailu": { "type": "string" },
+        "kopieEmail": { "type": "string" },
+        "poleFormulare": { "type": "array" },
+        "vzhled": { "type": "object" }
+      }
+    },
+    "PredavaciProtokol": {
+      "title": "PredavaciProtokol",
+      "description": "Záznam o předání nebo vrácení přístupových čipů ve sdílené kolekci predavaci_protokoly.",
+      "type": "object",
+      "properties": {
+        "nazevProtokolu": { "type": "string" },
+        "bytId": { "type": "string" },
+        "cp": { "type": "string" },
+        "prostor": { "type": "string" },
+        "uzivatel": { "type": "string" },
+        "emailPrijemce": { "type": "string" },
+        "predaneCipy": { "type": "array", "items": { "type": "string" } },
+        "typUkonu": { "type": "string", "enum": ["predani", "vraceni"] },
+        "poznamka": { "type": "string" },
+        "odeslanoZ": { "type": "string", "enum": ["BDS INFO čip", "BDS portál"] },
+        "datumOdeslani": { "type": "string", "format": "date-time" }
+      },
+      "required": ["nazevProtokolu", "bytId", "predaneCipy", "typUkonu", "odeslanoZ", "datumOdeslani"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserRegistration" },
+      "description": "Profily registrovaných uživatelů a jejich povolené služby."
+    },
+    "/app_config/{configId}": {
+      "schema": { "$ref": "#/entities/ServicePolicy" },
+      "description": "Globální nastavení systému povolování služeb (dokument service_policy)."
+    },
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminEntry" },
+      "description": "Seznam UID správců oprávněných schvalovat registrace a měnit služby."
+    },
+    "/cipy/{kartaCislo}": {
+      "schema": { "$ref": "#/entities/CipRecord" },
+      "description": "Přístupové čipy a karty ve sdílené databázi ai-studio-bdsportl-4a9a5079-083b-41be-b8b4-ebf5ceeae750 projektu bds-portal-b2278."
+    },
+    "/obyvatele/{bytId}": {
+      "schema": { "$ref": "#/entities/ObyvatelRecord" },
+      "description": "Obyvatelé a byty ve sdílené databázi ai-studio-bdsportl-4a9a5079-083b-41be-b8b4-ebf5ceeae750 projektu bds-portal-b2278."
+    },
+    "/nastaveni/{configDocId}": {
+      "schema": { "$ref": "#/entities/PredavaciFormularTemplate" },
+      "description": "Sdílená nastavení a šablona formuláře (predavaci_formular) v databázi BDS portál."
+    },
+    "/predavaci_protokoly/{protokolId}": {
+      "schema": { "$ref": "#/entities/PredavaciProtokol" },
+      "description": "Sdílená historie předávacích protokolů čipů mezi BDS portál a BDS INFO čip."
+    }
+  }
+}

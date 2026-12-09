@@ -1,0 +1,6 @@
+{
+  "name": "BDS - Info čip",
+  "description": "Aplikace pro skenování NFC čipů s výpočtem ID, správu importované databáze z Excelu, historii skenování a export dat.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
