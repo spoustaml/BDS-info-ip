@@ -547,4 +547,33 @@ class BdsPortalModelsTest {
             doc.formatUpdateDialogMessage()
         )
     }
+
+    @Test
+    fun `AppUpdateLauncher resolves updates cache file and deletes stale cached APK files`() {
+        val tempCacheDir = java.nio.file.Files.createTempDirectory("bds-cache-test").toFile()
+        try {
+            val resolvedFile = com.example.ui.components.AppUpdateLauncher.resolveUpdateApkFile(tempCacheDir)
+            assertEquals("updates", resolvedFile.parentFile?.name)
+            assertEquals("bds-infocip-update.apk", resolvedFile.name)
+
+            val updatesDir = resolvedFile.parentFile!!
+            updatesDir.mkdirs()
+            val staleOne = java.io.File(updatesDir, "bds-infocip-update.apk").apply {
+                writeText("old-apk-bytes")
+            }
+            val staleTwo = java.io.File(updatesDir, "bds-infocip-update-old.apk").apply {
+                writeText("older-apk-bytes")
+            }
+            assertEquals(true, staleOne.exists())
+            assertEquals(true, staleTwo.exists())
+
+            val deletedCount = com.example.ui.components.AppUpdateLauncher.cleanupCachedUpdatesInDir(tempCacheDir)
+            assertEquals(2, deletedCount)
+            assertEquals(false, staleOne.exists())
+            assertEquals(false, staleTwo.exists())
+        } finally {
+            tempCacheDir.deleteRecursively()
+        }
+    }
 }
+

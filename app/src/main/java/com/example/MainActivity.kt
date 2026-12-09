@@ -154,6 +154,7 @@ class MainActivity : FragmentActivity() {
             )
         )
         nfcAdapter = NfcAdapter.getDefaultAdapter(this)
+        AppUpdateLauncher.cleanupCachedUpdates(this)
         syncBiometricAvailability()
         handleNfcIntent(intent)
 
@@ -226,12 +227,9 @@ class MainActivity : FragmentActivity() {
                     val context = LocalContext.current
                     AppUpdateDialog(
                         updateInfo = availableUpdate,
-                        onUpdateNow = {
-                            suppressNextAutoLock = true
-                            AppUpdateLauncher.openUpdateUrl(context, availableUpdate.apkUrl)
-                            viewModel.dismissUpdateDialog()
-                        },
-                        onDismissLater = viewModel::dismissUpdateDialog
+                        context = context,
+                        onBeforeLaunchInstaller = { suppressNextAutoLock = true },
+                        onUpdateCompletedOrDismissed = viewModel::dismissUpdateDialog
                     )
                 }
             }
