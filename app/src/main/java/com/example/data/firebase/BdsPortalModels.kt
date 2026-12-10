@@ -809,10 +809,78 @@ data class PredavaciProtokolRecord(
 
 @Keep
 @IgnoreExtraProperties
+data class AppUpdateReleaseEntry(
+    val versionName: String = "",
+    val versionCode: Int = 0,
+    val releaseDate: String = "",
+    val summary: String = "",
+    val highlights: List<String> = emptyList()
+) {
+    companion object {
+        fun fromMap(data: Map<String, Any?>): AppUpdateReleaseEntry? {
+            val code = coerceFirestoreIntOrNull(data["versionCode"]) ?: 0
+            val rawName = coerceFirestoreString(data["versionName"]).ifEmpty {
+                coerceFirestoreString(data["verze"])
+            }
+            val resolvedName = rawName.ifEmpty { if (code > 0) "1.0.$code" else "" }
+            if (resolvedName.isEmpty() && code <= 0) return null
+
+            val dateStr = coerceFirestoreString(data["datum"]).ifEmpty {
+                coerceFirestoreString(data["releaseDate"])
+            }
+            val summaryStr = coerceFirestoreString(data["popisZmen"]).ifEmpty {
+                coerceFirestoreString(data["summary"]).ifEmpty {
+                    coerceFirestoreString(data["releaseNotes"])
+                }
+            }
+            val highlightsList = parseHighlightsList(data["zmeny"] ?: data["highlights"], summaryStr)
+
+            return AppUpdateReleaseEntry(
+                versionName = resolvedName,
+                versionCode = code,
+                releaseDate = dateStr,
+                summary = summaryStr.ifEmpty { DEFAULT_SUMMARY_FOR_UPDATE },
+                highlights = highlightsList
+            )
+        }
+
+        internal fun parseHighlightsList(raw: Any?, fallbackText: String = ""): List<String> {
+            val fromList = (raw as? Iterable<*>)
+                ?.mapNotNull { coerceFirestoreString(it).trim().takeIf { s -> s.isNotEmpty() } }
+                .orEmpty()
+            if (fromList.isNotEmpty()) return fromList
+
+            val rawString = coerceFirestoreString(raw).ifEmpty { fallbackText }
+            if (rawString.isBlank()) return emptyList()
+
+            val lines = rawString
+                .lines()
+                .map { line ->
+                    line.trim()
+                        .removePrefix("•")
+                        .removePrefix("-")
+                        .removePrefix("*")
+                        .trim()
+                }
+                .filter { it.isNotEmpty() }
+
+            return if (lines.size > 1) lines else emptyList()
+        }
+
+        const val DEFAULT_SUMMARY_FOR_UPDATE =
+            "Vylepšení stability, synchronizace s BDS Portálem a opravy drobných chyb."
+    }
+}
+
+@Keep
+@IgnoreExtraProperties
 data class InfocipVerzeDocument(
     val versionCode: Int = 0,
     val versionName: String = "",
     val apkUrl: String = DEFAULT_APK_URL,
+    val releaseNotes: String = "",
+    val releaseHighlights: List<String> = emptyList(),
+    val remoteHistory: List<AppUpdateReleaseEntry> = emptyList(),
     val updatedAt: Timestamp? = null
 ) {
     fun isNewerThan(installedVersionCode: Int): Boolean =
@@ -821,19 +889,185 @@ data class InfocipVerzeDocument(
     fun formatUpdateDialogMessage(): String =
         "Je k dispozici nová verze BDS INFO čip (v$versionName). Chcete ji nyní stáhnout a nainstalovat?"
 
+    /**
+     * Basic summary of changes brought by this update for the update offer dialog.
+     */
+    val resolvedReleaseNotesSummary: String
+        get() {
+            val clean = releaseNotes.trim()
+            if (clean.isNotEmpty()) {
+                val firstLine = clean.lines().firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+                if (firstLine.isNotEmpty()) {
+                    return firstLine.removePrefix("•").removePrefix("-").trim()
+                }
+            }
+            val matchedBuiltIn = BUILT_IN_RELEASE_HISTORY.firstOrNull {
+                it.versionName.equals(versionName, ignoreCase = true) ||
+                    (versionCode > 0 && it.versionCode == versionCode)
+            }
+            if (matchedBuiltIn != null && matchedBuiltIn.summary.isNotBlank()) {
+                return matchedBuiltIn.summary
+            }
+            return DEFAULT_UPDATE_SUMMARY
+        }
+
+    /**
+     * Bullet-point highlights of changes brought by this update for the update offer dialog.
+     */
+    val resolvedReleaseHighlights: List<String>
+        get() {
+            if (releaseHighlights.isNotEmpty()) return releaseHighlights
+            val matchedBuiltIn = BUILT_IN_RELEASE_HISTORY.firstOrNull {
+                it.versionName.equals(versionName, ignoreCase = true) ||
+                    (versionCode > 0 && it.versionCode == versionCode)
+            }
+            if (matchedBuiltIn != null && matchedBuiltIn.highlights.isNotEmpty()) {
+                return matchedBuiltIn.highlights
+            }
+            return DEFAULT_UPDATE_HIGHLIGHTS
+        }
+
     companion object {
         const val DEFAULT_APK_URL = "https://github.com/spoustaml/bds-infocip-dist/releases/latest/download/bds-infocip.apk"
         const val DIALOG_TITLE = "Dostupná aktualizace aplikace"
+        const val DEFAULT_UPDATE_SUMMARY =
+            "Aktualizace přináší vylepšení funkcí čtečky, předávacích protokolů a synchronizace s databází BDS Portál."
+
+        val DEFAULT_UPDATE_HIGHLIGHTS: List<String> = listOf(
+            "Spolehlivější stahování a přímá instalace aktualizací uvnitř aplikace",
+            "Sjednocený A4 předávací protokol čipů s webovým BDS Portálem (tisk i PDF export)",
+            "Zrychlení synchronizace s kolekcemi cipy a obyvatele včetně offline režimu"
+        )
+
+        /**
+         * Built-in chronological release history of BDS - Info čip (newest first).
+         */
+        val BUILT_IN_RELEASE_HISTORY: List<AppUpdateReleaseEntry> = listOf(
+            AppUpdateReleaseEntry(
+                versionName = "1.0.5",
+                versionCode = 5,
+                releaseDate = "Prosinec 2026",
+                summary = "Spolehlivá instalace aktualizací na pozadí, přehled novinek a sjednocený A4 předávací protokol",
+                highlights = listOf(
+                    "Oprava automatické instalace staženého APK balíčku (oprávnění REQUEST_INSTALL_PACKAGES a kontrola integrity archivu)",
+                    "Přehled novinek přímo v okně nabídky aktualizace a kompletní historie verzí v okně Info aplikace",
+                    "100% sjednocení A4 předávacího protokolu čipů (aktivní i deaktivované čipy jednotky, živá šablona z Firestore, tisk a PDF export) s webovým BDS Portálem"
+                )
+            ),
+            AppUpdateReleaseEntry(
+                versionName = "1.0.4",
+                versionCode = 4,
+                releaseDate = "Prosinec 2026",
+                summary = "Stahování aktualizací přímo v aplikaci, ochrana proti dvojitému načtení NFC čipu a rychlé přihlášení",
+                highlights = listOf(
+                    "Vnitřní stahování aktualizace s ukazatelem průběhu (0–100 %) do mezipaměti aplikace bez otevírání prohlížeče a automatický úklid po instalaci",
+                    "Ochrana proti duplicitnímu načtení NFC čipu (potlačení opakovaného skenu stejného čipu do 4 sekund a při otevřeném detailu čipu)",
+                    "Zjednodušené jednoklikové přihlášení ve vývojovém prostředí"
+                )
+            ),
+            AppUpdateReleaseEntry(
+                versionName = "1.0.3",
+                versionCode = 3,
+                releaseDate = "Prosinec 2026",
+                summary = "Změna kategorie čipu pro administrátory a automatická distribuce aktualizací přes GitHub Releases",
+                highlights = listOf(
+                    "Možnost měnit kategorii čipu (Bytový, Nebytový, Servis / UNI, Rezerva, Ostatní) přímo v detailu čipu s oprávněním pro administrátora",
+                    "Automatické sestavení podepsaného APK na GitHubu, nahrání do GitHub Releases a zápis verze do kolekce nastaveni/infocip_verze"
+                )
+            ),
+            AppUpdateReleaseEntry(
+                versionName = "1.0.2",
+                versionCode = 2,
+                releaseDate = "Listopad 2026",
+                summary = "Plnohodnotný offline režim Firestore a elektronické předávací protokoly čipů",
+                highlights = listOf(
+                    "Neomezená lokální mezipaměť Firestore pro čtení i zápis čipů a obyvatel bez připojení k internetu",
+                    "Vystavování a ukládání předávacích protokolů (predavaci_protokoly) s exportem do PDF a odesláním e-mailem"
+                )
+            ),
+            AppUpdateReleaseEntry(
+                versionName = "1.0.1",
+                versionCode = 1,
+                releaseDate = "Říjen 2026",
+                summary = "První vydání mobilní čtečky a správy přístupových čipů BDS - Info čip",
+                highlights = listOf(
+                    "Okamžité načtení čipu přes NFC nebo ruční vyhledání podle kódu (Wiegand / HEX / DEC)",
+                    "Napojení na sdílenou databázi BDS Portál (kolekce cipy a obyvatele), aktivace/deaktivace čipů a import/export Excel (.xlsx / .csv)"
+                )
+            )
+        )
+
+        /**
+         * Merges any remote release history from Firestore (`nastaveni/infocip_verze`)
+         * with the built-in release history, ordered newest first without duplicates.
+         */
+        fun resolveMergedHistory(remoteDoc: InfocipVerzeDocument?): List<AppUpdateReleaseEntry> {
+            val byVersionName = linkedMapOf<String, AppUpdateReleaseEntry>()
+
+            if (remoteDoc != null && remoteDoc.versionName.isNotBlank()) {
+                val matchedBuiltIn = BUILT_IN_RELEASE_HISTORY.firstOrNull {
+                    it.versionName.equals(remoteDoc.versionName, ignoreCase = true)
+                }
+                val topEntry = AppUpdateReleaseEntry(
+                    versionName = remoteDoc.versionName,
+                    versionCode = remoteDoc.versionCode,
+                    releaseDate = matchedBuiltIn?.releaseDate?.ifBlank { "Nejnovější vydání" } ?: "Nejnovější vydání",
+                    summary = remoteDoc.resolvedReleaseNotesSummary,
+                    highlights = remoteDoc.resolvedReleaseHighlights
+                )
+                byVersionName[topEntry.versionName.lowercase()] = topEntry
+            }
+
+            remoteDoc?.remoteHistory?.forEach { entry ->
+                val key = entry.versionName.lowercase()
+                if (key.isNotBlank() && !byVersionName.containsKey(key)) {
+                    byVersionName[key] = entry
+                }
+            }
+
+            BUILT_IN_RELEASE_HISTORY.forEach { builtIn ->
+                val key = builtIn.versionName.lowercase()
+                if (!byVersionName.containsKey(key)) {
+                    byVersionName[key] = builtIn
+                }
+            }
+
+            return byVersionName.values.sortedWith(
+                compareByDescending<AppUpdateReleaseEntry> { it.versionCode }
+                    .thenByDescending { it.versionName }
+            )
+        }
 
         fun fromMap(data: Map<String, Any?>): InfocipVerzeDocument {
             val code = coerceFirestoreIntOrNull(data["versionCode"]) ?: 0
             val rawName = coerceFirestoreString(data["versionName"])
             val resolvedName = rawName.ifEmpty { if (code > 0) "1.0.$code" else "" }
             val resolvedUrl = coerceFirestoreString(data["apkUrl"]).ifEmpty { DEFAULT_APK_URL }
+
+            val rawNotes = coerceFirestoreString(data["popisZmen"]).ifEmpty {
+                coerceFirestoreString(data["releaseNotes"]).ifEmpty {
+                    coerceFirestoreString(data["changelog"])
+                }
+            }
+            val parsedHighlights = AppUpdateReleaseEntry.parseHighlightsList(
+                raw = data["zmeny"] ?: data["highlights"],
+                fallbackText = rawNotes
+            )
+            val parsedHistory = (data["historieVerzi"] as? Iterable<*> ?: data["history"] as? Iterable<*>)
+                ?.mapNotNull { item ->
+                    val map = item as? Map<*, *> ?: return@mapNotNull null
+                    val stringKeyed = map.entries.associate { (k, v) -> k.toString() to v }
+                    AppUpdateReleaseEntry.fromMap(stringKeyed)
+                }
+                .orEmpty()
+
             return InfocipVerzeDocument(
                 versionCode = code,
                 versionName = resolvedName,
                 apkUrl = resolvedUrl,
+                releaseNotes = rawNotes,
+                releaseHighlights = parsedHighlights,
+                remoteHistory = parsedHistory,
                 updatedAt = data["updatedAt"] as? Timestamp
             )
         }
@@ -877,7 +1111,8 @@ data class PortalDatabaseUiState(
     val cipyById: Map<String, CipDocument> = emptyMap(),
     val obyvateleById: Map<String, ObyvatelDocument> = emptyMap(),
     val activeChipsByBytId: Map<String, List<CipDocument>> = emptyMap(),
-    val handoverTemplate: PredavaciFormularTemplate = PredavaciFormularTemplate()
+    val handoverTemplate: PredavaciFormularTemplate = PredavaciFormularTemplate(),
+    val latestVersionInfo: InfocipVerzeDocument? = null
 ) {
     val isOfflineMode: Boolean
         get() = isDeviceOffline || isFromCache

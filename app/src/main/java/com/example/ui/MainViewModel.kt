@@ -421,12 +421,32 @@ class MainViewModel(
                 initialValue = false
             )
 
+    private val latestRemoteVersionFlow: Flow<InfocipVerzeDocument?> = combine(
+        portalVersionStream,
+        remoteVersionFlow
+    ) { liveVersion, fetchedVersion ->
+        listOfNotNull(liveVersion, fetchedVersion).maxByOrNull { it.versionCode }
+    }
+
+    private data class PortalSyncMetadata(
+        val isOnline: Boolean,
+        val protokolyPending: Boolean,
+        val queuedPending: Boolean,
+        val latestVersionInfo: InfocipVerzeDocument?
+    )
+
     private val portalSyncMetadataFlow = combine(
         isDeviceOnlineFlow,
         portalProtokolyPendingStream,
-        queuedWritePendingFlow
-    ) { isOnline, protokolyPending, queuedPending ->
-        Triple(isOnline, protokolyPending, queuedPending)
+        queuedWritePendingFlow,
+        latestRemoteVersionFlow
+    ) { isOnline, protokolyPending, queuedPending, latestVersion ->
+        PortalSyncMetadata(
+            isOnline = isOnline,
+            protokolyPending = protokolyPending,
+            queuedPending = queuedPending,
+            latestVersionInfo = latestVersion
+        )
     }
 
     private val portalDbStateFlow: StateFlow<PortalDatabaseUiState> = combine(
@@ -454,12 +474,12 @@ class MainViewModel(
             else -> PortalConnectionStatus.CONNECTED
         }
 
-        val isDeviceOffline = !syncMeta.first
+        val isDeviceOffline = !syncMeta.isOnline
         val isFromCache = (cipyBatch?.isFromCache == true) || (obyvateleBatch?.isFromCache == true)
         val hasPendingWrites = (cipyBatch?.hasPendingWrites == true) ||
             (obyvateleBatch?.hasPendingWrites == true) ||
-            syncMeta.second ||
-            syncMeta.third
+            syncMeta.protokolyPending ||
+            syncMeta.queuedPending
 
         PortalDatabaseUiState(
             projectId = portalRepository.projectId,
@@ -479,7 +499,8 @@ class MainViewModel(
             activeChipsByBytId = cipy
                 .filter { it.aktivni && !it.bytId.isNullOrBlank() }
                 .groupBy { it.bytId!! },
-            handoverTemplate = handoverTemplate
+            handoverTemplate = handoverTemplate,
+            latestVersionInfo = syncMeta.latestVersionInfo
         )
     }.stateIn(
         scope = viewModelScope,

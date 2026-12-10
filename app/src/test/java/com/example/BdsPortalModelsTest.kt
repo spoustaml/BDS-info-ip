@@ -518,13 +518,27 @@ class BdsPortalModelsTest {
     }
 
     @Test
-    fun `InfocipVerzeDocument parses Firestore fields, compares versionCode, and formats Czech update dialog message`() {
+    fun `InfocipVerzeDocument parses Firestore fields, release notes, history, and formats Czech update dialog message`() {
         val ts = com.google.firebase.Timestamp(1767225600L, 0)
         val doc = com.example.data.firebase.InfocipVerzeDocument.fromMap(
             mapOf(
                 "versionCode" to 25L,
                 "versionName" to "1.0.25",
                 "apkUrl" to "https://github.com/spoustaml/bds-infocip-dist/releases/latest/download/bds-infocip.apk",
+                "popisZmen" to "Nový přehled změn při aktualizaci a historie verzí v Info aplikace.",
+                "zmeny" to listOf(
+                    "Přehled novinek v okně nabídky aktualizace",
+                    "Kompletní historie aktualizací a vylepšení v Info aplikace"
+                ),
+                "historieVerzi" to listOf(
+                    mapOf(
+                        "versionCode" to 24L,
+                        "versionName" to "1.0.24",
+                        "datum" to "10.12.2026",
+                        "popisZmen" to "Oprava automatické instalace APK na pozadí",
+                        "zmeny" to listOf("Doplnění REQUEST_INSTALL_PACKAGES a kontroly hlavičky APK")
+                    )
+                ),
                 "updatedAt" to ts
             )
         )
@@ -546,6 +560,18 @@ class BdsPortalModelsTest {
             "Je k dispozici nová verze BDS INFO čip (v1.0.25). Chcete ji nyní stáhnout a nainstalovat?",
             doc.formatUpdateDialogMessage()
         )
+        assertEquals(
+            "Nový přehled změn při aktualizaci a historie verzí v Info aplikace.",
+            doc.resolvedReleaseNotesSummary
+        )
+        assertEquals(2, doc.resolvedReleaseHighlights.size)
+        assertEquals("Přehled novinek v okně nabídky aktualizace", doc.resolvedReleaseHighlights[0])
+
+        val mergedHistory = com.example.data.firebase.InfocipVerzeDocument.resolveMergedHistory(doc)
+        assertEquals("1.0.25", mergedHistory.first().versionName)
+        assertEquals("1.0.24", mergedHistory[1].versionName)
+        assert(mergedHistory.any { it.versionName == "1.0.5" })
+        assert(mergedHistory.any { it.versionName == "1.0.1" })
     }
 
     @Test

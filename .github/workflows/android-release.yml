@@ -96,6 +96,7 @@ jobs:
           VERSION_NAME: 1.0.${{ github.run_number }}
           APK_URL: https://github.com/spoustaml/bds-infocip-dist/releases/latest/download/bds-infocip.apk
           FIRESTORE_DATABASE_ID: ai-studio-bdsportl-4a9a5079-083b-41be-b8b4-ebf5ceeae750
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
         run: |
           npm init -y >/dev/null 2>&1
           npm install firebase-admin --no-save --silent
@@ -120,13 +121,41 @@ jobs:
           const versionCode = Number(process.env.VERSION_CODE);
           const versionName = String(process.env.VERSION_NAME);
           const apkUrl = String(process.env.APK_URL);
+          const rawCommitMsg = String(process.env.COMMIT_MESSAGE || '').trim();
+          const lines = rawCommitMsg
+            .split(/\r?\n/)
+            .map((l) => l.trim().replace(/^[-*•]\s*/, ''))
+            .filter(Boolean);
+          const popisZmen = lines[0] || 'Vylepšení přímé aktualizace v aplikaci, přehledu změn a sjednoceného A4 předávacího protokolu.';
+          const zmeny = lines.length > 1 ? lines.slice(1) : [popisZmen];
+          const todayCz = new Intl.DateTimeFormat('cs-CZ', { day: '2-digit', month: '2-digit', year: 'numeric' }).format(new Date());
 
           async function updateVersionDoc() {
-            await db.collection('nastaveni').doc('infocip_verze').set(
+            const docRef = db.collection('nastaveni').doc('infocip_verze');
+            const snap = await docRef.get();
+            const existingHistory = snap.exists && Array.isArray(snap.data()?.historieVerzi)
+              ? snap.data().historieVerzi
+              : [];
+            const filteredHistory = existingHistory.filter(
+              (item) => item && item.versionName !== versionName && Number(item.versionCode) !== versionCode
+            );
+            const newEntry = {
+              versionCode,
+              versionName,
+              datum: todayCz,
+              popisZmen,
+              zmeny,
+            };
+            const updatedHistory = [newEntry, ...filteredHistory].slice(0, 20);
+
+            await docRef.set(
               {
                 versionCode,
                 versionName,
                 apkUrl,
+                popisZmen,
+                zmeny,
+                historieVerzi: updatedHistory,
                 updatedAt: FieldValue.serverTimestamp(),
               },
               { merge: true }
