@@ -1,8 +1,15 @@
 package com.example.ui.components
 
+import android.app.Activity
+import android.content.ClipData
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -15,6 +22,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.OpenInBrowser
+import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -22,6 +31,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -45,12 +55,15 @@ import com.example.ui.theme.BdsIceBlueBg
 import com.example.ui.theme.BdsNavy
 import com.example.ui.theme.CoralError
 import com.example.ui.theme.CoralErrorBg
+import com.example.ui.theme.EmeraldSuccess
+import com.example.ui.theme.EmeraldSuccessBg
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
@@ -59,13 +72,57 @@ object AppUpdateLauncher {
     const val UPDATES_CACHE_DIR = "updates"
     const val UPDATE_APK_FILENAME = "bds-infocip-update.apk"
     private const val APK_MIME_TYPE = "application/vnd.android.package-archive"
-    private const val MAX_REDIRECTS = 6
+    private const val MAX_REDIRECTS = 10
 
     fun resolveUpdatesDir(cacheDir: File): File =
         File(cacheDir, UPDATES_CACHE_DIR)
 
     fun resolveUpdateApkFile(cacheDir: File): File =
         File(resolveUpdatesDir(cacheDir), UPDATE_APK_FILENAME)
+
+    /**
+     * Checks whether the APK file exists and starts with the standard ZIP/APK magic bytes (`PK\x03\x04`).
+     * Prevents passing HTML error pages or corrupt files to Android's PackageInstaller.
+     */
+    fun isValidApkFile(file: File): Boolean {
+        if (!file.exists() || !file.isFile || file.length() < 4L) return false
+        return runCatching {
+            val header = ByteArray(4)
+            FileInputStream(file).use { fis ->
+                if (fis.read(header) != 4) return false
+            }
+            header[0] == 0x50.toByte() && // 'P'
+                header[1] == 0x4B.toByte() && // 'K'
+                header[2] == 0x03.toByte() &&
+                header[3] == 0x04.toByte()
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Checks whether this application has user permission to request APK package installation
+     * (`REQUEST_INSTALL_PACKAGES` / "Instalovat neznámé aplikace").
+     */
+    fun canRequestPackageInstalls(context: Context): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching { context.packageManager.canRequestPackageInstalls() }.getOrDefault(false)
+        } else {
+            true
+        }
+    }
+
+    /**
+     * Builds the system Settings intent for granting "Install unknown apps" to this package.
+     */
+    fun buildUnknownSourcesSettingsIntent(context: Context): Intent {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:${context.packageName}")
+            )
+        } else {
+            Intent(Settings.ACTION_SECURITY_SETTINGS)
+        }
+    }
 
     /**
      * Cleans up any previously downloaded `.apk` packages in `context.cacheDir/updates/`
@@ -88,7 +145,8 @@ object AppUpdateLauncher {
 
     /**
      * Downloads the APK directly to `context.cacheDir/updates/bds-infocip-update.apk`
-     * on `Dispatchers.IO`, cleaning up any previous file first and reporting percentage progress (0..100).
+     * on `Dispatchers.IO`, cleaning up any previous file first, following GitHub Release redirects,
+     * reporting percentage progress (0..100), and validating the ZIP/APK signature before returning.
      */
     suspend fun downloadApkToCache(
         context: Context,
@@ -111,16 +169,17 @@ object AppUpdateLauncher {
             try {
                 while (redirects <= MAX_REDIRECTS) {
                     val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
-                        instanceFollowRedirects = true
-                        connectTimeout = 15_000
-                        readTimeout = 30_000
+                        instanceFollowRedirects = false
+                        connectTimeout = 20_000
+                        readTimeout = 45_000
                         requestMethod = "GET"
-                        setRequestProperty("Accept", "$APK_MIME_TYPE, application/octet-stream, */*")
+                        setRequestProperty("Accept", "*/*")
+                        setRequestProperty("Accept-Encoding", "identity")
                         setRequestProperty("User-Agent", "BDS-Info-Cip-Android/${BuildConfig.VERSION_NAME}")
                     }
                     conn.connect()
                     val code = conn.responseCode
-                    if (code in 301..308) {
+                    if (code in listOf(301, 302, 303, 307, 308)) {
                         val location = conn.getHeaderField("Location")
                         conn.disconnect()
                         if (location.isNullOrBlank()) {
@@ -132,7 +191,7 @@ object AppUpdateLauncher {
                     }
                     if (code !in 200..299) {
                         conn.disconnect()
-                        throw IllegalStateException("Stahování selhalo (HTTP $code).")
+                        throw IllegalStateException("Stahování aktualizace selhalo (HTTP $code).")
                     }
                     connection = conn
                     break
@@ -160,7 +219,7 @@ object AppUpdateLauncher {
                             if (totalBytes > 0L) {
                                 val percent = ((downloadedBytes * 100L) / totalBytes)
                                     .toInt()
-                                    .coerceIn(0, 100)
+                                    .coerceIn(0, 99)
                                 if (percent != lastReportedPercent) {
                                     lastReportedPercent = percent
                                     withContext(Dispatchers.Main) {
@@ -178,6 +237,22 @@ object AppUpdateLauncher {
                     throw IllegalStateException("Stažený aktualizační balíček je prázdný.")
                 }
 
+                if (totalBytes > 0L && downloadedBytes != totalBytes) {
+                    outputFile.delete()
+                    throw IllegalStateException(
+                        "Stahování bylo přerušeno ($downloadedBytes z $totalBytes bajtů). Zkuste to prosím znovu."
+                    )
+                }
+
+                if (!isValidApkFile(outputFile)) {
+                    outputFile.delete()
+                    throw IllegalStateException(
+                        "Stažený soubor není platný instalační balíček APK (zkontrolujte URL aktualizace)."
+                    )
+                }
+
+                runCatching { outputFile.setReadable(true, false) }
+
                 withContext(Dispatchers.Main) {
                     onProgressPercent(100)
                 }
@@ -188,21 +263,41 @@ object AppUpdateLauncher {
         }
     }
 
+    private fun Context.findActivity(): Activity? {
+        var current: Context? = this
+        while (current is ContextWrapper) {
+            if (current is Activity) return current
+            current = current.baseContext
+        }
+        return null
+    }
+
     /**
      * Launches the Android system package installer for the downloaded APK in `context.cacheDir/updates/`
-     * via `FileProvider.getUriForFile(...)`, falling back to `openUpdateUrl` only if no installer activity exists.
+     * via `FileProvider.getUriForFile(...)`.
      */
     fun installCachedApk(context: Context, apkFile: File): Result<Unit> = runCatching {
-        require(apkFile.exists() && apkFile.length() > 0L) {
-            "Soubor aktualizace nebyl v mezipaměti nalezen."
+        require(apkFile.exists() && isValidApkFile(apkFile)) {
+            "Platný soubor aktualizace nebyl v mezipaměti nalezen."
         }
         val authority = "${context.packageName}.fileprovider"
         val apkUri: Uri = FileProvider.getUriForFile(context, authority, apkFile)
+        val activity = context.findActivity()
         val installIntent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(apkUri, APK_MIME_TYPE)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            clipData = ClipData.newRawUri("", apkUri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            if (activity == null) {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
+            putExtra(Intent.EXTRA_INSTALLER_PACKAGE_NAME, context.packageName)
         }
-        context.startActivity(installIntent)
+        if (activity != null) {
+            activity.startActivity(installIntent)
+        } else {
+            context.startActivity(installIntent)
+        }
     }
 
     fun openUpdateUrl(context: Context, apkUrl: String): Result<Unit> = runCatching {
@@ -224,7 +319,101 @@ fun AppUpdateDialog(
     val scope = rememberCoroutineScope()
     var isDownloading by remember(updateInfo.versionCode) { mutableStateOf(false) }
     var progressPercent by remember(updateInfo.versionCode) { mutableIntStateOf(0) }
+    var downloadedApkFile by remember(updateInfo.versionCode) { mutableStateOf<File?>(null) }
+    var needsInstallPermission by remember(updateInfo.versionCode) { mutableStateOf(false) }
+    var installerLaunched by remember(updateInfo.versionCode) { mutableStateOf(false) }
     var errorMessage by remember(updateInfo.versionCode) { mutableStateOf<String?>(null) }
+
+    val tryLaunchInstaller: (File) -> Unit = { apkFile ->
+        if (!AppUpdateLauncher.canRequestPackageInstalls(context)) {
+            needsInstallPermission = true
+            errorMessage = null
+        } else {
+            needsInstallPermission = false
+            onBeforeLaunchInstaller()
+            AppUpdateLauncher.installCachedApk(context, apkFile)
+                .onSuccess {
+                    installerLaunched = true
+                    errorMessage = null
+                }
+                .onFailure { err ->
+                    errorMessage = err.localizedMessage
+                        ?: "Nepodařilo se spustit systémový instalátor balíčku."
+                }
+        }
+    }
+
+    val unknownSourcesLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        val readyFile = downloadedApkFile
+        if (AppUpdateLauncher.canRequestPackageInstalls(context)) {
+            needsInstallPermission = false
+            if (readyFile != null && AppUpdateLauncher.isValidApkFile(readyFile)) {
+                tryLaunchInstaller(readyFile)
+            }
+        } else {
+            needsInstallPermission = true
+            errorMessage = "Instalace z této aplikace nebyla v nastavení povolena. Povolte přepínač „Povolit z tohoto zdroje“."
+        }
+    }
+
+    val openUnknownSourcesSettings: () -> Unit = {
+        onBeforeLaunchInstaller()
+        runCatching {
+            unknownSourcesLauncher.launch(AppUpdateLauncher.buildUnknownSourcesSettingsIntent(context))
+        }.onFailure {
+            runCatching {
+                context.startActivity(
+                    AppUpdateLauncher.buildUnknownSourcesSettingsIntent(context).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                )
+            }.onFailure { err ->
+                errorMessage = err.localizedMessage
+                    ?: "Nepodařilo se otevřít nastavení povolení instalace."
+            }
+        }
+    }
+
+    val startDownloadAndInstall: () -> Unit = {
+        val existingFile = downloadedApkFile
+        if (existingFile != null && AppUpdateLauncher.isValidApkFile(existingFile)) {
+            if (!AppUpdateLauncher.canRequestPackageInstalls(context)) {
+                needsInstallPermission = true
+                openUnknownSourcesSettings()
+            } else {
+                tryLaunchInstaller(existingFile)
+            }
+        } else if (!isDownloading) {
+            isDownloading = true
+            progressPercent = 0
+            errorMessage = null
+            installerLaunched = false
+            scope.launch {
+                val downloadResult = AppUpdateLauncher.downloadApkToCache(
+                    context = context,
+                    apkUrl = updateInfo.apkUrl,
+                    onProgressPercent = { pct -> progressPercent = pct }
+                )
+                downloadResult.onSuccess { apkFile ->
+                    isDownloading = false
+                    downloadedApkFile = apkFile
+                    if (!AppUpdateLauncher.canRequestPackageInstalls(context)) {
+                        needsInstallPermission = true
+                        openUnknownSourcesSettings()
+                    } else {
+                        tryLaunchInstaller(apkFile)
+                    }
+                }.onFailure { err ->
+                    isDownloading = false
+                    downloadedApkFile = null
+                    errorMessage = err.localizedMessage
+                        ?: "Stažení aktualizace se nezdařilo. Zkontrolujte připojení k internetu."
+                }
+            }
+        }
+    }
 
     AlertDialog(
         onDismissRequest = {
@@ -338,6 +527,40 @@ fun AppUpdateDialog(
                     }
                 }
 
+                if (!isDownloading && downloadedApkFile != null && needsInstallPermission) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = BdsIceBlueBg,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = "Balíček je stažen (100 %). Pro dokončení instalace povolte v nastavení telefonu „Povolit z tohoto zdroje“.",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = BdsNavy
+                            )
+                        }
+                    }
+                } else if (!isDownloading && downloadedApkFile != null && installerLaunched) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = EmeraldSuccessBg,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Balíček byl stažen a předán systémovému instalátoru. Pokud se okno instalace neotevřelo, klepněte na „Spustit instalaci“.",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium,
+                            color = EmeraldSuccess,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
+
                 val currentError = errorMessage
                 if (!currentError.isNullOrBlank()) {
                     Surface(
@@ -345,50 +568,42 @@ fun AppUpdateDialog(
                         color = CoralErrorBg,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(
-                            text = currentError,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = CoralError,
-                            modifier = Modifier
-                                .padding(10.dp)
-                                .testTag("update_download_error_text")
-                        )
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = currentError,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = CoralError,
+                                modifier = Modifier.testTag("update_download_error_text")
+                            )
+                            OutlinedButton(
+                                onClick = {
+                                    onBeforeLaunchInstaller()
+                                    AppUpdateLauncher.openUpdateUrl(context, updateInfo.apkUrl)
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 40.dp)
+                                    .testTag("update_fallback_browser_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.OpenInBrowser,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Stáhnout ručně v prohlížeči")
+                            }
+                        }
                     }
                 }
             }
         },
         confirmButton = {
             Button(
-                onClick = {
-                    if (!isDownloading) {
-                        isDownloading = true
-                        progressPercent = 0
-                        errorMessage = null
-                        scope.launch {
-                            val downloadResult = AppUpdateLauncher.downloadApkToCache(
-                                context = context,
-                                apkUrl = updateInfo.apkUrl,
-                                onProgressPercent = { pct -> progressPercent = pct }
-                            )
-                            downloadResult.onSuccess { apkFile ->
-                                isDownloading = false
-                                onBeforeLaunchInstaller()
-                                AppUpdateLauncher.installCachedApk(context, apkFile)
-                                    .onSuccess {
-                                        onUpdateCompletedOrDismissed()
-                                    }
-                                    .onFailure { err ->
-                                        errorMessage = err.localizedMessage
-                                            ?: "Nepodařilo se spustit systémový instalátor balíčku."
-                                    }
-                            }.onFailure { err ->
-                                isDownloading = false
-                                errorMessage = err.localizedMessage
-                                    ?: "Stažení aktualizace se nezdařilo. Zkontrolujte připojení k internetu."
-                            }
-                        }
-                    }
-                },
+                onClick = startDownloadAndInstall,
                 enabled = !isDownloading,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = BdsNavy,
@@ -399,18 +614,18 @@ fun AppUpdateDialog(
                     .testTag("update_now_button")
             ) {
                 Icon(
-                    imageVector = Icons.Filled.SystemUpdate,
+                    imageVector = if (needsInstallPermission) Icons.Filled.Security else Icons.Filled.SystemUpdate,
                     contentDescription = null,
                     modifier = Modifier.size(18.dp)
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
-                    text = if (isDownloading) {
-                        "Stahuji... $progressPercent %"
-                    } else if (errorMessage != null) {
-                        "Zkusit znovu"
-                    } else {
-                        "Aktualizovat nyní"
+                    text = when {
+                        isDownloading -> "Stahuji... $progressPercent %"
+                        downloadedApkFile != null && needsInstallPermission -> "Povolit a instalovat"
+                        downloadedApkFile != null -> "Spustit instalaci"
+                        errorMessage != null -> "Zkusit znovu"
+                        else -> "Aktualizovat nyní"
                     },
                     fontWeight = FontWeight.Bold
                 )
@@ -428,7 +643,7 @@ fun AppUpdateDialog(
                     .heightIn(min = 48.dp)
                     .testTag("update_later_button")
             ) {
-                Text("Později")
+                Text(if (installerLaunched) "Zavřít" else "Později")
             }
         },
         modifier = Modifier.testTag("app_update_dialog")

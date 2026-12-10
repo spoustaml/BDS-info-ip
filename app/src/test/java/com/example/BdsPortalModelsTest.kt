@@ -549,7 +549,7 @@ class BdsPortalModelsTest {
     }
 
     @Test
-    fun `AppUpdateLauncher resolves updates cache file and deletes stale cached APK files`() {
+    fun `AppUpdateLauncher resolves updates cache file, validates APK ZIP magic header, and deletes stale cached APK files`() {
         val tempCacheDir = java.nio.file.Files.createTempDirectory("bds-cache-test").toFile()
         try {
             val resolvedFile = com.example.ui.components.AppUpdateLauncher.resolveUpdateApkFile(tempCacheDir)
@@ -558,19 +558,19 @@ class BdsPortalModelsTest {
 
             val updatesDir = resolvedFile.parentFile!!
             updatesDir.mkdirs()
-            val staleOne = java.io.File(updatesDir, "bds-infocip-update.apk").apply {
-                writeText("old-apk-bytes")
+            val htmlErrorFile = java.io.File(updatesDir, "bds-infocip-update.apk").apply {
+                writeText("<!DOCTYPE html><html><body>Not found</body></html>")
             }
-            val staleTwo = java.io.File(updatesDir, "bds-infocip-update-old.apk").apply {
-                writeText("older-apk-bytes")
+            val validApkFile = java.io.File(updatesDir, "bds-infocip-valid.apk").apply {
+                writeBytes(byteArrayOf(0x50, 0x4B, 0x03, 0x04, 0x14, 0x00, 0x08, 0x00))
             }
-            assertEquals(true, staleOne.exists())
-            assertEquals(true, staleTwo.exists())
+            assertEquals(false, com.example.ui.components.AppUpdateLauncher.isValidApkFile(htmlErrorFile))
+            assertEquals(true, com.example.ui.components.AppUpdateLauncher.isValidApkFile(validApkFile))
 
             val deletedCount = com.example.ui.components.AppUpdateLauncher.cleanupCachedUpdatesInDir(tempCacheDir)
             assertEquals(2, deletedCount)
-            assertEquals(false, staleOne.exists())
-            assertEquals(false, staleTwo.exists())
+            assertEquals(false, htmlErrorFile.exists())
+            assertEquals(false, validApkFile.exists())
         } finally {
             tempCacheDir.deleteRecursively()
         }
