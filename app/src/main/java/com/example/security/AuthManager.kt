@@ -12,11 +12,14 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+import com.example.BuildConfig
+
 data class SecuritySettings(
-    val autoLockOnBackground: Boolean = true,
+    val autoLockOnBackground: Boolean = !BuildConfig.DEBUG,
     val rotationLocked: Boolean = true,
     val rememberUsername: Boolean = true,
-    val biometricEnabled: Boolean = true
+    val biometricEnabled: Boolean = true,
+    val stayLoggedIn: Boolean = true
 )
 
 data class RegisteredUserProfile(
@@ -52,11 +55,14 @@ class AuthManager(context: Context) {
     }
 
     fun getSettings(): SecuritySettings {
+        val stayLoggedIn = prefs.getBoolean(PREF_STAY_LOGGED_IN, true)
+        val defaultAutoLock = if (BuildConfig.DEBUG || stayLoggedIn) false else true
         return SecuritySettings(
-            autoLockOnBackground = prefs.getBoolean(PREF_AUTO_LOCK, true),
+            autoLockOnBackground = prefs.getBoolean(PREF_AUTO_LOCK, defaultAutoLock),
             rotationLocked = prefs.getBoolean(PREF_ROTATION_LOCK, true),
             rememberUsername = prefs.getBoolean(PREF_REMEMBER_USER, true),
-            biometricEnabled = prefs.getBoolean(PREF_BIOMETRIC_ENABLED, true)
+            biometricEnabled = prefs.getBoolean(PREF_BIOMETRIC_ENABLED, true),
+            stayLoggedIn = stayLoggedIn
         )
     }
 
@@ -66,7 +72,43 @@ class AuthManager(context: Context) {
             .putBoolean(PREF_ROTATION_LOCK, settings.rotationLocked)
             .putBoolean(PREF_REMEMBER_USER, settings.rememberUsername)
             .putBoolean(PREF_BIOMETRIC_ENABLED, settings.biometricEnabled)
+            .putBoolean(PREF_STAY_LOGGED_IN, settings.stayLoggedIn)
             .apply()
+    }
+
+    fun isSessionActive(): Boolean =
+        prefs.getBoolean(PREF_SESSION_ACTIVE, true)
+
+    fun setSessionActive(active: Boolean) {
+        prefs.edit().putBoolean(PREF_SESSION_ACTIVE, active).apply()
+    }
+
+    /**
+     * In development builds (BuildConfig.DEBUG), automatically provisions a default local owner
+     * account if none is configured yet so the developer does not have to repeatedly enter
+     * username and password on every rebuild or emulator reset.
+     */
+    fun ensureDefaultDevAccount(isDebugBuild: Boolean = BuildConfig.DEBUG): Boolean {
+        if (!isDebugBuild) return false
+        if (isAccountConfigured()) return true
+        return registerAccount(
+            fullName = DEV_DEFAULT_FULL_NAME,
+            email = DEV_DEFAULT_EMAIL,
+            organization = DEV_DEFAULT_ORG,
+            username = DEV_DEFAULT_USERNAME,
+            password = DEV_DEFAULT_PASSWORD
+        ).onSuccess {
+            setSessionActive(true)
+        }.isSuccess
+    }
+
+    fun shouldAutoAuthenticateOnLaunch(isDebugBuild: Boolean = BuildConfig.DEBUG): Boolean {
+        if (isDebugBuild) {
+            ensureDefaultDevAccount(true)
+            return isAccountConfigured() && isSessionActive()
+        }
+        val settings = getSettings()
+        return isAccountConfigured() && settings.stayLoggedIn && isSessionActive()
     }
 
     fun registerAccount(
@@ -241,8 +283,16 @@ class AuthManager(context: Context) {
         private const val PREF_ROTATION_LOCK = "rotation_locked"
         private const val PREF_REMEMBER_USER = "remember_username"
         private const val PREF_BIOMETRIC_ENABLED = "biometric_enabled"
+        private const val PREF_STAY_LOGGED_IN = "stay_logged_in"
+        private const val PREF_SESSION_ACTIVE = "session_active"
         private const val PREF_DAILY_NFC_DATE = "daily_nfc_scan_date"
         private const val PREF_DAILY_NFC_COUNT = "daily_nfc_scan_count"
+
+        const val DEV_DEFAULT_USERNAME = "admin"
+        const val DEV_DEFAULT_PASSWORD = "1234"
+        private const val DEV_DEFAULT_FULL_NAME = "Vývojový účet (BDS)"
+        private const val DEV_DEFAULT_EMAIL = "spoustaml@gmail.com"
+        private const val DEV_DEFAULT_ORG = "BDS"
 
         private const val KEY_FULL_NAME = "full_name"
         private const val KEY_EMAIL = "email"

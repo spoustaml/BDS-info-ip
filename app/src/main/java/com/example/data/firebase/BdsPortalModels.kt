@@ -307,7 +307,7 @@ enum class PortalConnectionStatus(val labelCs: String) {
 @IgnoreExtraProperties
 data class PredavaciFormularVzhled(
     val logoBase64: String = "",
-    val logoSirkaPx: Int = 140,
+    val logoSirkaPx: Int = DEFAULT_LOGO_WIDTH_PX,
     val zarovnaniLoga: String = ALIGN_LEFT,
     val primarniBarva: String = DEFAULT_PRIMARY_HEX,
     val akcentBarva: String = DEFAULT_ACCENT_HEX
@@ -320,14 +320,15 @@ data class PredavaciFormularVzhled(
     companion object {
         const val ALIGN_LEFT = "left"
         const val ALIGN_CENTER = "center"
-        const val DEFAULT_PRIMARY_HEX = "#0F294A"
-        const val DEFAULT_ACCENT_HEX = "#1D4ED8"
+        const val DEFAULT_LOGO_WIDTH_PX = 72
+        const val DEFAULT_PRIMARY_HEX = "#0F3D6E"
+        const val DEFAULT_ACCENT_HEX = "#93C5FD"
 
         fun fromAny(raw: Any?): PredavaciFormularVzhled {
             val map = raw as? Map<*, *> ?: return PredavaciFormularVzhled()
             val logoBase64 = coerceFirestoreString(map["logoBase64"])
-            val rawWidth = coerceFirestoreIntOrNull(map["logoSirkaPx"]) ?: 140
-            val widthPx = rawWidth.coerceIn(32, 480)
+            val rawWidth = coerceFirestoreIntOrNull(map["logoSirkaPx"]) ?: DEFAULT_LOGO_WIDTH_PX
+            val widthPx = rawWidth.coerceIn(24, 480)
             val rawAlign = coerceFirestoreString(map["zarovnaniLoga"]).lowercase()
             val align = when (rawAlign) {
                 "center", "stred", "střed" -> ALIGN_CENTER
@@ -380,14 +381,30 @@ data class PredavaciFormularPole(
     val poradi: Int = 0
 ) {
     companion object {
+        val DEFAULT_SECTION_KEYS = listOf(
+            "typUkonu",
+            "dum",
+            "prostor",
+            "uzivatel",
+            "datumACas",
+            "dotceneCipy",
+            "aktivniCipy",
+            "deaktivovaneCipy",
+            "poznamka",
+            "podpisy"
+        )
+
         val DEFAULT_FIELDS = listOf(
-            PredavaciFormularPole(key = "typUkonu", nazev = "Typ úkonu", viditelne = true, povinne = true, poradi = 1),
-            PredavaciFormularPole(key = "cp", nazev = "Číslo popisné (vchod)", viditelne = true, povinne = true, poradi = 2),
-            PredavaciFormularPole(key = "prostor", nazev = "Prostor / byt", viditelne = true, povinne = true, poradi = 3),
-            PredavaciFormularPole(key = "uzivatel", nazev = "Uživatel / nájemce", viditelne = true, povinne = true, poradi = 4),
-            PredavaciFormularPole(key = "emailPrijemce", nazev = "E-mail příjemce", viditelne = true, povinne = false, poradi = 5),
-            PredavaciFormularPole(key = "predaneCipy", nazev = "Předané / vrácené čipy", viditelne = true, povinne = true, poradi = 6),
-            PredavaciFormularPole(key = "poznamka", nazev = "Poznámka", viditelne = true, povinne = false, poradi = 7)
+            PredavaciFormularPole(key = "typUkonu", nazev = "Předmět úkonu", viditelne = true, povinne = true, poradi = 1),
+            PredavaciFormularPole(key = "dum", nazev = "Pro dům / vchod", viditelne = true, povinne = true, poradi = 2),
+            PredavaciFormularPole(key = "prostor", nazev = "Číslo bytu / jednotky", viditelne = true, povinne = true, poradi = 3),
+            PredavaciFormularPole(key = "uzivatel", nazev = "Jméno vlastníka / uživatele", viditelne = true, povinne = true, poradi = 4),
+            PredavaciFormularPole(key = "datumACas", nazev = "Datum a čas vystavení", viditelne = true, povinne = false, poradi = 5),
+            PredavaciFormularPole(key = "dotceneCipy", nazev = "Dotčené čipy v tomto úkonu", viditelne = true, povinne = true, poradi = 6),
+            PredavaciFormularPole(key = "aktivniCipy", nazev = "Aktivní čipy jednotky", viditelne = true, povinne = false, poradi = 7),
+            PredavaciFormularPole(key = "deaktivovaneCipy", nazev = "Deaktivované čipy jednotky", viditelne = true, povinne = false, poradi = 8),
+            PredavaciFormularPole(key = "poznamka", nazev = "Poznámka k předání / odebrání čipu", viditelne = true, povinne = false, poradi = 9),
+            PredavaciFormularPole(key = "podpisy", nazev = "Prohlášení a podpisy", viditelne = true, povinne = false, poradi = 10)
         )
 
         fun parseList(raw: Any?): List<PredavaciFormularPole> {
@@ -399,8 +416,17 @@ data class PredavaciFormularPole(
                             v + mapOf("key" to (v["key"] ?: k)),
                             idx + 1
                         )
+                        is Boolean -> {
+                            val cleanKey = normalizeFieldKey(k?.toString().orEmpty())
+                            PredavaciFormularPole(
+                                key = cleanKey,
+                                nazev = defaultLabelForKey(cleanKey),
+                                viditelne = v,
+                                poradi = idx + 1
+                            )
+                        }
                         is String -> PredavaciFormularPole(
-                            key = k?.toString().orEmpty().trim(),
+                            key = normalizeFieldKey(k?.toString().orEmpty()),
                             nazev = v.trim(),
                             poradi = idx + 1
                         )
@@ -419,21 +445,24 @@ data class PredavaciFormularPole(
             is String -> {
                 val clean = item.trim()
                 if (clean.isEmpty()) null
-                else PredavaciFormularPole(
-                    key = normalizeFieldKey(clean),
-                    nazev = defaultLabelForKey(clean),
-                    viditelne = true,
-                    povinne = false,
-                    poradi = defaultOrder
-                )
+                else {
+                    val normKey = normalizeFieldKey(clean)
+                    PredavaciFormularPole(
+                        key = normKey,
+                        nazev = defaultLabelForKey(normKey),
+                        viditelne = true,
+                        povinne = false,
+                        poradi = defaultOrder
+                    )
+                }
             }
             is Map<*, *> -> {
                 val rawKey = coerceFirestoreString(item["key"] ?: item["id"] ?: item["pole"] ?: item["field"])
                 val rawName = coerceFirestoreString(item["nazev"] ?: item["label"] ?: item["title"] ?: item["popisek"])
                 val normalizedKey = normalizeFieldKey(rawKey.ifEmpty { rawName })
                 val label = rawName.ifEmpty { defaultLabelForKey(normalizedKey) }
-                val visible = if (item.containsKey("viditelne") || item.containsKey("visible")) {
-                    coerceFirestoreBoolean(item["viditelne"] ?: item["visible"], default = true)
+                val visible = if (item.containsKey("viditelne") || item.containsKey("visible") || item.containsKey("enabled")) {
+                    coerceFirestoreBoolean(item["viditelne"] ?: item["visible"] ?: item["enabled"], default = true)
                 } else {
                     true
                 }
@@ -453,27 +482,38 @@ data class PredavaciFormularPole(
         fun normalizeFieldKey(raw: String): String {
             val low = raw.trim().lowercase()
             return when (low) {
-                "typukonu", "typ_ukonu", "ukon", "typ úkonu" -> "typUkonu"
+                "typukonu", "typ_ukonu", "ukon", "typ úkonu", "predmetukonu", "předmět úkonu" -> "typUkonu"
+                "dum", "dům", "produm", "pro dům / vchod" -> "dum"
                 "bytid", "byt_id" -> "bytId"
                 "cp", "č.p.", "vchod", "cislo popisne", "číslo popisné" -> "cp"
-                "prostor", "byt", "prostor / byt" -> "prostor"
-                "uzivatel", "uživatel", "obyvatel", "jmeno", "jméno" -> "uzivatel"
+                "prostor", "byt", "prostor / byt", "číslo bytu / jednotky" -> "prostor"
+                "uzivatel", "uživatel", "obyvatel", "jmeno", "jméno", "jméno vlastníka / uživatele" -> "uzivatel"
+                "datumacas", "datum_a_cas", "datum", "datum a čas", "datum a čas vystavení" -> "datumACas"
                 "emailprijemce", "email_prijemce", "email", "e-mail", "e-mail příjemce" -> "emailPrijemce"
-                "predanecipy", "predane_cipy", "cipy", "čipy", "kartaCislo" -> "predaneCipy"
+                "dotcenecipy", "dotcene_cipy", "dotčené čipy" -> "dotceneCipy"
+                "predanecipy", "predane_cipy", "cipy", "čipy", "kartacislo" -> "predaneCipy"
+                "aktivnicipy", "aktivni_cipy", "aktivní čipy", "aktivní čipy jednotky" -> "aktivniCipy"
+                "deaktivovanecipy", "deaktivovane_cipy", "deaktivované čipy", "deaktivované čipy jednotky" -> "deaktivovaneCipy"
                 "poznamka", "poznámka" -> "poznamka"
+                "podpisy", "prohlaseni", "prohlášení", "prohlášení a podpisy" -> "podpisy"
                 else -> raw.trim()
             }
         }
 
         fun defaultLabelForKey(keyOrName: String): String = when (normalizeFieldKey(keyOrName)) {
-            "typUkonu" -> "Typ úkonu"
+            "typUkonu" -> "Předmět úkonu"
+            "dum" -> "Pro dům / vchod"
             "bytId" -> "ID bytu (bytId)"
             "cp" -> "Číslo popisné (vchod)"
-            "prostor" -> "Prostor / byt"
-            "uzivatel" -> "Uživatel / nájemce"
+            "prostor" -> "Číslo bytu / jednotky"
+            "uzivatel" -> "Jméno vlastníka / uživatele"
+            "datumACas" -> "Datum a čas vystavení"
             "emailPrijemce" -> "E-mail příjemce"
-            "predaneCipy" -> "Předané / vrácené čipy"
-            "poznamka" -> "Poznámka"
+            "dotceneCipy", "predaneCipy" -> "Dotčené čipy v tomto úkonu"
+            "aktivniCipy" -> "Aktivní čipy jednotky"
+            "deaktivovaneCipy" -> "Deaktivované čipy jednotky"
+            "poznamka" -> "Poznámka k předání / odebrání čipu"
+            "podpisy" -> "Prohlášení a podpisy"
             else -> keyOrName.trim().ifEmpty { "Pole" }
         }
     }
@@ -491,29 +531,123 @@ data class PredavaciFormularTemplate(
     val vzhled: PredavaciFormularVzhled = PredavaciFormularVzhled(),
     val isLoadedFromFirestore: Boolean = false
 ) {
-    fun formatEmailSubject(prostor: String, uzivatel: String, cp: String): String {
+    fun formatDumLabel(cp: String): String {
+        val cleanOrg = hlavickaOrganizace.trim()
+        val cleanCp = cp.trim()
+        return when {
+            cleanOrg.isNotEmpty() && cleanCp.isNotEmpty() -> "$cleanOrg · Čp. $cleanCp"
+            cleanCp.isNotEmpty() -> "Čp. $cleanCp"
+            cleanOrg.isNotEmpty() -> cleanOrg
+            else -> "—"
+        }
+    }
+
+    fun formatEmailSubject(
+        prostor: String,
+        uzivatel: String,
+        cp: String = "",
+        dum: String = formatDumLabel(cp)
+    ): String {
         val raw = predmetEmailu.ifBlank { DEFAULT_EMAIL_SUBJECT }
         return raw
             .replace("{prostor}", prostor.trim(), ignoreCase = true)
             .replace("{uzivatel}", uzivatel.trim(), ignoreCase = true)
             .replace("{cp}", cp.trim(), ignoreCase = true)
+            .replace("{dum}", dum.trim(), ignoreCase = true)
             .replace("  ", " ")
             .trim()
     }
 
-    fun labelForField(key: String, fallback: String): String =
-        poleFormulare.firstOrNull { it.key.equals(key, ignoreCase = true) }
-            ?.nazev
-            ?.takeIf { it.isNotBlank() }
-            ?: fallback
+    fun formatDeclarationText(
+        prostor: String,
+        dum: String,
+        uzivatel: String,
+        cp: String = ""
+    ): String {
+        val raw = textProhlaseni.ifBlank { DEFAULT_DECLARATION }
+        val resolvedProstor = prostor.trim().ifEmpty { "—" }
+        val resolvedDum = dum.trim().ifEmpty { formatDumLabel(cp) }
+        val resolvedUzivatel = uzivatel.trim().ifEmpty { "—" }
+        return raw
+            .replace("{prostor}", resolvedProstor, ignoreCase = true)
+            .replace("{dum}", resolvedDum, ignoreCase = true)
+            .replace("{uzivatel}", resolvedUzivatel, ignoreCase = true)
+            .replace("{cp}", cp.trim().ifEmpty { "—" }, ignoreCase = true)
+            .trim()
+    }
+
+    fun labelForField(key: String, fallback: String): String {
+        val aliases = when (key.lowercase()) {
+            "cp", "dum" -> listOf("cp", "dum")
+            "predanecipy", "dotcenecipy" -> listOf("predaneCipy", "dotceneCipy")
+            else -> listOf(key)
+        }
+        return poleFormulare.firstOrNull { field ->
+            aliases.any { alias -> field.key.equals(alias, ignoreCase = true) }
+        }?.nazev?.takeIf { it.isNotBlank() } ?: fallback
+    }
 
     fun orderedFieldKeys(): List<String> {
         val configured = poleFormulare
             .filter { it.viditelne && it.key.isNotBlank() }
-            .map { it.key }
+            .map {
+                when (it.key) {
+                    "dum" -> "cp"
+                    "dotceneCipy" -> "predaneCipy"
+                    else -> it.key
+                }
+            }
         val defaults = listOf("typUkonu", "cp", "prostor", "uzivatel", "emailPrijemce", "predaneCipy", "poznamka")
         return (configured + defaults.filter { def -> configured.none { it.equals(def, ignoreCase = true) } })
             .distinctBy { it.lowercase() }
+    }
+
+    /**
+     * Returns the enabled print/preview sections in their configured order.
+     * Supports the web BDS Portál section keys:
+     * ["typUkonu", "dum", "prostor", "uzivatel", "datumACas", "dotceneCipy", "aktivniCipy", "deaktivovaneCipy", "poznamka", "podpisy"]
+     */
+    fun orderedPrintSectionKeys(): List<String> {
+        val canonicalKeys = poleFormulare
+            .filter { it.viditelne && it.key.isNotBlank() }
+            .map {
+                when (it.key) {
+                    "cp" -> "dum"
+                    "predaneCipy" -> "dotceneCipy"
+                    else -> it.key
+                }
+            }
+            .distinct()
+
+        val hasPortalSectionConfig = poleFormulare.any {
+            it.key in setOf("dum", "datumACas", "dotceneCipy", "aktivniCipy", "deaktivovaneCipy", "podpisy")
+        }
+        return if (hasPortalSectionConfig) {
+            canonicalKeys
+        } else {
+            val explicitlyHidden = poleFormulare
+                .filter { !it.viditelne }
+                .map {
+                    when (it.key) {
+                        "cp" -> "dum"
+                        "predaneCipy" -> "dotceneCipy"
+                        else -> it.key
+                    }
+                }
+                .toSet()
+            (canonicalKeys + PredavaciFormularPole.DEFAULT_SECTION_KEYS)
+                .distinct()
+                .filterNot { it in explicitlyHidden }
+        }
+    }
+
+    fun isPrintSectionEnabled(sectionKey: String): Boolean {
+        val canonical = when (sectionKey) {
+            "cp" -> "dum"
+            "predaneCipy" -> "dotceneCipy"
+            else -> sectionKey
+        }
+        return orderedPrintSectionKeys().any { it.equals(canonical, ignoreCase = true) }
     }
 
     companion object {
@@ -552,9 +686,13 @@ data class PredavaciFormularTemplate(
     }
 }
 
-enum class HandoverActionType(val rawValue: String, val labelCs: String) {
-    PREDANI("predani", "Předání čipu"),
-    VRACENI("vraceni", "Vrácení čipu");
+enum class HandoverActionType(
+    val rawValue: String,
+    val labelCs: String,
+    val protocolCheckboxLabelCs: String
+) {
+    PREDANI("predani", "Předání čipu", "Předání čipu"),
+    VRACENI("vraceni", "Vrácení čipu", "Odebrání / deaktivace čipu");
 
     companion object {
         fun fromRaw(raw: String?): HandoverActionType =
@@ -584,23 +722,62 @@ data class PredavaciProtokolRecord(
     val sentAtMillis: Long
         get() = datumOdeslani?.toDate()?.time ?: 0L
 
-    fun toFirestoreCreateMap(): Map<String, Any?> = mapOf(
-        "nazevProtokolu" to nazevProtokolu,
-        "bytId" to bytId,
-        "cp" to cp,
-        "prostor" to prostor,
-        "uzivatel" to uzivatel,
-        "emailPrijemce" to emailPrijemce,
-        "predaneCipy" to predaneCipy,
-        "typUkonu" to actionType.rawValue,
-        "poznamka" to poznamka,
-        "odeslanoZ" to SOURCE_APP,
-        "datumOdeslani" to FieldValue.serverTimestamp()
-    )
+    fun toFirestoreCreateMap(): Map<String, Any?> {
+        val cleanTitle = nazevProtokolu.trim()
+            .ifEmpty { PredavaciFormularTemplate.DEFAULT_TITLE }
+            .take(200)
+        val cleanBytId = bytId.trim().take(128)
+        val cleanCp = cp.trim().take(16)
+        val cleanProstor = prostor.trim().take(64)
+        val cleanUzivatel = deduplicateUserName(uzivatel).take(150)
+        val cleanEmail = emailPrijemce.trim().take(150)
+        val cleanCipy = predaneCipy
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .take(50)
+        val cleanPoznamka = poznamka.trim().take(1000)
+
+        return mapOf(
+            "nazevProtokolu" to cleanTitle,
+            "bytId" to cleanBytId,
+            "cp" to cleanCp,
+            "prostor" to cleanProstor,
+            "uzivatel" to cleanUzivatel,
+            "emailPrijemce" to cleanEmail,
+            "predaneCipy" to cleanCipy,
+            "typUkonu" to actionType.rawValue,
+            "poznamka" to cleanPoznamka,
+            "odeslanoZ" to SOURCE_APP,
+            "datumOdeslani" to FieldValue.serverTimestamp()
+        )
+    }
 
     companion object {
         const val SOURCE_APP = "BDS INFO čip"
         const val SOURCE_PORTAL = "BDS portál"
+
+        fun deduplicateUserName(raw: String): String {
+            val collapsedSpaces = raw.trim().replace(Regex("\\s+"), " ")
+            if (collapsedSpaces.isEmpty()) return ""
+            // Deduplicate if separated by bullet/comma/dash (e.g. "Jan Novák · Jan Novák")
+            val sepParts = collapsedSpaces.split(Regex("\\s*[·•,;\\-|/]\\s*"))
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinctBy { it.lowercase() }
+            val joined = if (sepParts.isNotEmpty()) sepParts.joinToString(", ") else collapsedSpaces
+            // Also check if the exact half of words is repeated twice (e.g. "Jan Novák Jan Novák")
+            val words = joined.split(" ")
+            if (words.size >= 2 && words.size % 2 == 0) {
+                val half = words.size / 2
+                val firstHalf = words.subList(0, half).joinToString(" ")
+                val secondHalf = words.subList(half, words.size).joinToString(" ")
+                if (firstHalf.equals(secondHalf, ignoreCase = true)) {
+                    return firstHalf
+                }
+            }
+            return joined
+        }
 
         fun fromMap(docId: String, data: Map<String, Any?>, timestamp: Timestamp? = null): PredavaciProtokolRecord {
             val resolvedTs = timestamp ?: (data["datumOdeslani"] as? Timestamp)
@@ -611,7 +788,7 @@ data class PredavaciProtokolRecord(
                 bytId = coerceFirestoreString(data["bytId"]),
                 cp = coerceFirestoreString(data["cp"]),
                 prostor = coerceFirestoreString(data["prostor"]),
-                uzivatel = coerceFirestoreString(data["uzivatel"]),
+                uzivatel = deduplicateUserName(coerceFirestoreString(data["uzivatel"])),
                 emailPrijemce = coerceFirestoreString(data["emailPrijemce"]),
                 predaneCipy = coerceFirestoreStringList(data["predaneCipy"]),
                 typUkonu = HandoverActionType.fromRaw(coerceFirestoreString(data["typUkonu"])).rawValue,

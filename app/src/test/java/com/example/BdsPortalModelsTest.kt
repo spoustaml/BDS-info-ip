@@ -575,5 +575,143 @@ class BdsPortalModelsTest {
             tempCacheDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `Unified BDS Portal handover protocol splits active and deactivated unit chips, formats placeholders, and deduplicates user names`() {
+        assertEquals(
+            "Jan Novák",
+            com.example.data.firebase.PredavaciProtokolRecord.deduplicateUserName("Jan Novák · Jan Novák")
+        )
+        assertEquals(
+            "Jan Novák, Marie Nováková",
+            com.example.data.firebase.PredavaciProtokolRecord.deduplicateUserName("Jan Novák, Jan Novák, Marie Nováková")
+        )
+
+        val template = com.example.data.firebase.PredavaciFormularTemplate.fromMap(
+            mapOf(
+                "nazev" to "Protokol o předání přístupového čipu",
+                "hlavickaOrganizace" to "SVJ čp. 854, 355 a 356 · Praha · IČO: 12345678",
+                "textProhlaseni" to "Já {uzivatel} potvrzuji převzetí čipu k jednotce {prostor} v domě {dum}.",
+                "predmetEmailu" to "Předávací protokol čipu - {prostor} ({uzivatel})",
+                "kopieEmail" to "spravce@bds.cz",
+                "poleFormulare" to listOf(
+                    "typUkonu",
+                    "dum",
+                    "prostor",
+                    "uzivatel",
+                    "datumACas",
+                    "dotceneCipy",
+                    "aktivniCipy",
+                    "deaktivovaneCipy",
+                    "poznamka",
+                    "podpisy"
+                ),
+                "vzhled" to mapOf(
+                    "logoBase64" to "",
+                    "logoSirkaPx" to 72,
+                    "zarovnaniLoga" to "left",
+                    "primarniBarva" to "#0F3D6E",
+                    "akcentBarva" to "#93C5FD"
+                )
+            )
+        )
+
+        val formattedDeclaration = template.formatDeclarationText(
+            prostor = "Byt 12 (854-B12)",
+            dum = template.formatDumLabel("854"),
+            uzivatel = "Jan Novák",
+            cp = "854"
+        )
+        assertEquals(
+            "Já Jan Novák potvrzuji převzetí čipu k jednotce Byt 12 (854-B12) v domě SVJ čp. 854, 355 a 356 · Praha · IČO: 12345678 · Čp. 854.",
+            formattedDeclaration
+        )
+
+        val activeHandedOverChip = CipDocument(
+            kartaCislo = "24853086",
+            systemId = 101,
+            bytId = "854-B12",
+            cp = "854",
+            puvodniOznaceni = "BYT 12 - HLAVNÍ",
+            aktivni = true,
+            platnostOd = "01.01.2025",
+            platnostDo = "31.12.2030",
+            poznamka = "Nový čip"
+        )
+        val activeOtherUnitChip = CipDocument(
+            kartaCislo = "24853087",
+            systemId = 102,
+            bytId = "854-B12",
+            cp = "854",
+            puvodniOznaceni = "BYT 12 - MANŽELKA",
+            aktivni = true
+        )
+        val deactivatedUnitChip = CipDocument(
+            kartaCislo = "24605998",
+            systemId = 88,
+            bytId = "854-B12",
+            cp = "854",
+            puvodniOznaceni = "deaktivován",
+            aktivni = false,
+            poznamka = "Ztracen"
+        )
+        val unrelatedUnitChip = CipDocument(
+            kartaCislo = "99999999",
+            systemId = 200,
+            bytId = "857-BYT-21",
+            cp = "857",
+            puvodniOznaceni = "BYT 21",
+            aktivni = true
+        )
+        val allCipy = listOf(activeHandedOverChip, activeOtherUnitChip, deactivatedUnitChip, unrelatedUnitChip)
+        val chipsById = allCipy.associateBy { it.kartaCislo }
+
+        val record = com.example.data.firebase.PredavaciProtokolRecord(
+            nazevProtokolu = template.nazev,
+            bytId = "854-B12",
+            cp = "854",
+            prostor = "Byt 12",
+            uzivatel = "Jan Novák · Jan Novák",
+            emailPrijemce = "jan.novak@example.cz",
+            predaneCipy = listOf("24853086"),
+            typUkonu = "predani",
+            poznamka = "Předáno osobně u vchodu."
+        )
+
+        val resolved = com.example.domain.HandoverProtocolFormatter.resolveUnitChips(
+            record = record,
+            chipsById = chipsById,
+            allCipy = allCipy
+        )
+        assertEquals(3, resolved.allUnitChips.size)
+        assertEquals(2, resolved.activeChips.size)
+        assertEquals(1, resolved.deactivatedChips.size)
+
+        val html = com.example.domain.HandoverProtocolFormatter.buildHtmlDocument(
+            record = record,
+            template = template,
+            chipsById = chipsById,
+            allCipy = allCipy
+        )
+
+        assert(html.contains("BDS PORTÁL · EVIDENCE PŘÍSTUPOVÝCH ČIPŮ"))
+        assert(html.contains("Datum vystavení"))
+        assert(html.contains("Předmět úkonu"))
+        assert(html.contains("Dotčené čipy v tomto úkonu"))
+        assert(html.contains("Předávaný: <strong class=\"mono\">24853086</strong>"))
+        assert(html.contains("Celkem čipů jednotky"))
+        assert(html.contains("(3 ks)"))
+        assert(html.contains("(2 ks)"))
+        assert(html.contains("(1 ks)"))
+        assert(html.contains("Aktivní čipy jednotky (2 ks)"))
+        assert(html.contains("Deaktivované čipy jednotky (1 ks)"))
+        assert(html.contains("#101"))
+        assert(html.contains("#102"))
+        assert(html.contains("#88"))
+        assert(html.contains("01.01.2025 – 31.12.2030"))
+        assert(html.contains(formattedDeclaration))
+        assert(html.contains("Podpis zástupce domu / správce"))
+        assert(html.contains("Podpis vlastníka / uživatele bytu"))
+    }
 }
 

@@ -54,8 +54,12 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.material.icons.filled.Bolt
+import com.example.BuildConfig
 import com.example.R
+import com.example.security.AuthManager
 import com.example.ui.components.BdsCard
+import com.example.ui.components.BdsGreenButton
 import com.example.ui.components.BdsIceBluePanel
 import com.example.ui.components.BdsPrimaryButton
 import com.example.ui.theme.BdsNavy
@@ -66,22 +70,33 @@ fun AuthScreen(
     isSetupMode: Boolean,
     initialUsername: String,
     rememberUsername: Boolean,
+    stayLoggedIn: Boolean = true,
     canUseBiometrics: Boolean,
     errorMessage: String?,
     lockoutSecondsRemaining: Int,
     onRememberUsernameChange: (Boolean) -> Unit,
+    onStayLoggedInChange: (Boolean) -> Unit = {},
     onSubmitSetup: (username: String, password: String, confirmPassword: String) -> Unit,
     onSubmitLogin: (username: String, password: String) -> Unit,
     onTriggerBiometric: () -> Unit,
+    onQuickDevLogin: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var username by remember(isSetupMode, initialUsername, rememberUsername) {
         mutableStateOf(
-            if (!isSetupMode && rememberUsername) initialUsername else ""
+            when {
+                !isSetupMode && rememberUsername && initialUsername.isNotBlank() -> initialUsername
+                BuildConfig.DEBUG -> initialUsername.ifBlank { AuthManager.DEV_DEFAULT_USERNAME }
+                else -> ""
+            }
         )
     }
-    var password by remember(isSetupMode) { mutableStateOf("") }
-    var confirmPassword by remember(isSetupMode) { mutableStateOf("") }
+    var password by remember(isSetupMode) {
+        mutableStateOf(if (BuildConfig.DEBUG) AuthManager.DEV_DEFAULT_PASSWORD else "")
+    }
+    var confirmPassword by remember(isSetupMode) {
+        mutableStateOf(if (BuildConfig.DEBUG) AuthManager.DEV_DEFAULT_PASSWORD else "")
+    }
     var passwordVisible by remember { mutableStateOf(false) }
     var hasAutoTriggeredBiometric by remember(isSetupMode) { mutableStateOf(false) }
 
@@ -168,6 +183,18 @@ fun AuthScreen(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+
+                if (BuildConfig.DEBUG) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    BdsGreenButton(
+                        text = "Rychlé přihlášení (Vývojový režim – bez hesla)",
+                        onClick = onQuickDevLogin,
+                        icon = Icons.Filled.Bolt,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("auth_quick_dev_login_button")
+                    )
+                }
 
                 Spacer(modifier = Modifier.height(14.dp))
 
@@ -275,6 +302,21 @@ fun AuthScreen(
                         )
                         Text(
                             text = "Zapamatovat uživatelské jméno",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Checkbox(
+                            checked = stayLoggedIn,
+                            onCheckedChange = onStayLoggedInChange,
+                            modifier = Modifier.testTag("auth_stay_logged_in_checkbox")
+                        )
+                        Text(
+                            text = "Zůstat trvale přihlášen (nevyžadovat heslo při startu)",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

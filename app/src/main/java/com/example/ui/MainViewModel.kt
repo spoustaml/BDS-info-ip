@@ -98,15 +98,18 @@ class MainViewModel(
     private var pendingWritesMonitorJob: Job? = null
 
     private val authStateFlow = MutableStateFlow(
-        AuthUiState(
-            isAccountConfigured = authManager.isAccountConfigured(),
-            isAuthenticated = false,
-            isGuestMode = true,
-            showRegistrationModal = false,
-            storedUsername = authManager.getStoredUsername().orEmpty(),
-            profile = authManager.getRegisteredProfile(),
-            securitySettings = authManager.getSettings()
-        )
+        run {
+            val autoAuthenticated = authManager.shouldAutoAuthenticateOnLaunch(BuildConfig.DEBUG)
+            AuthUiState(
+                isAccountConfigured = authManager.isAccountConfigured(),
+                isAuthenticated = autoAuthenticated,
+                isGuestMode = !autoAuthenticated,
+                showRegistrationModal = false,
+                storedUsername = authManager.getStoredUsername().orEmpty(),
+                profile = authManager.getRegisteredProfile(),
+                securitySettings = authManager.getSettings()
+            )
+        }
     )
 
     private var failedLoginAttempts = 0
@@ -1001,6 +1004,7 @@ class MainViewModel(
             }
             result.onSuccess {
                 failedLoginAttempts = 0
+                authManager.setSessionActive(true)
                 authStateFlow.value = authStateFlow.value.copy(
                     isAccountConfigured = true,
                     isAuthenticated = true,
@@ -1028,6 +1032,7 @@ class MainViewModel(
             }
             if (ok) {
                 failedLoginAttempts = 0
+                authManager.setSessionActive(true)
                 authStateFlow.value = authStateFlow.value.copy(
                     isAuthenticated = true,
                     isGuestMode = false,
@@ -1049,6 +1054,27 @@ class MainViewModel(
                     )
                 }
             }
+        }
+    }
+
+    fun quickDevLogin() {
+        viewModelScope.launch {
+            withContext(Dispatchers.Default) {
+                authManager.ensureDefaultDevAccount(true)
+                authManager.setSessionActive(true)
+            }
+            lockoutJob?.cancel()
+            failedLoginAttempts = 0
+            authStateFlow.value = authStateFlow.value.copy(
+                isAccountConfigured = authManager.isAccountConfigured(),
+                isAuthenticated = true,
+                isGuestMode = false,
+                showRegistrationModal = false,
+                storedUsername = authManager.getStoredUsername().orEmpty(),
+                profile = authManager.getRegisteredProfile(),
+                errorMessage = null,
+                lockoutSecondsRemaining = 0
+            )
         }
     }
 
@@ -1079,6 +1105,7 @@ class MainViewModel(
         if (!authStateFlow.value.isAccountConfigured) return
         lockoutJob?.cancel()
         failedLoginAttempts = 0
+        authManager.setSessionActive(true)
         authStateFlow.value = authStateFlow.value.copy(
             isAuthenticated = true,
             isGuestMode = false,
@@ -1096,6 +1123,7 @@ class MainViewModel(
 
     fun logout() {
         if (!authStateFlow.value.isAccountConfigured) return
+        authManager.setSessionActive(false)
         activeScanMetaFlow.value = null
         activeResidentBytIdFlow.value = null
         handoverDraftFlow.value = null
@@ -1111,7 +1139,8 @@ class MainViewModel(
         val current = authStateFlow.value
         if (current.isAccountConfigured &&
             current.isAuthenticated &&
-            current.securitySettings.autoLockOnBackground
+            current.securitySettings.autoLockOnBackground &&
+            !current.securitySettings.stayLoggedIn
         ) {
             logout()
         }
@@ -1119,6 +1148,15 @@ class MainViewModel(
 
     fun setRememberUsername(remember: Boolean) {
         val updated = authStateFlow.value.securitySettings.copy(rememberUsername = remember)
+        authManager.updateSettings(updated)
+        authStateFlow.value = authStateFlow.value.copy(securitySettings = updated)
+    }
+
+    fun setStayLoggedIn(stayLoggedIn: Boolean) {
+        val updated = authStateFlow.value.securitySettings.copy(
+            stayLoggedIn = stayLoggedIn,
+            autoLockOnBackground = if (stayLoggedIn) false else authStateFlow.value.securitySettings.autoLockOnBackground
+        )
         authManager.updateSettings(updated)
         authStateFlow.value = authStateFlow.value.copy(securitySettings = updated)
     }
@@ -1250,11 +1288,29 @@ class MainViewModel(
     fun openHandoverHistoryPreview(record: PredavaciProtokolRecord) {
         val portalDb = uiState.value.portalDb
         val template = portalDb.handoverTemplate
-        val html = HandoverProtocolFormatter.buildHtmlDocument(record, template, portalDb.cipyById)
-        val subject = HandoverProtocolFormatter.buildEmailSubject(template, record)
-        val body = HandoverProtocolFormatter.buildEmailBodyText(record, template, portalDb.cipyById)
+        val resident = portalDb.obyvateleById[record.bytId]
+        val enrichedRecord = record.copy(
+            cp = record.cp.ifBlank { resident?.cp.orEmpty() },
+            prostor = record.prostor.ifBlank { resident?.prostor.orEmpty() },
+            uzivatel = PredavaciProtokolRecord.deduplicateUserName(
+                record.uzivatel.ifBlank { resident?.uzivatel.orEmpty() }
+            )
+        )
+        val html = HandoverProtocolFormatter.buildHtmlDocument(
+            record = enrichedRecord,
+            template = template,
+            chipsById = portalDb.cipyById,
+            allCipy = portalDb.cipy
+        )
+        val subject = HandoverProtocolFormatter.buildEmailSubject(template, enrichedRecord)
+        val body = HandoverProtocolFormatter.buildEmailBodyText(
+            record = enrichedRecord,
+            template = template,
+            chipsById = portalDb.cipyById,
+            allCipy = portalDb.cipy
+        )
         handoverPreviewFlow.value = HandoverPreviewPayload(
-            record = record,
+            record = enrichedRecord,
             template = template,
             htmlContent = html,
             emailSubject = subject,
@@ -1286,12 +1342,13 @@ class MainViewModel(
             return
         }
 
+        val cleanUser = PredavaciProtokolRecord.deduplicateUserName(uzivatel)
         val record = PredavaciProtokolRecord(
-            nazevProtokolu = template.nazev,
+            nazevProtokolu = template.nazev.ifBlank { PredavaciFormularTemplate.DEFAULT_TITLE },
             bytId = bytId.trim(),
             cp = cp.trim(),
             prostor = prostor.trim(),
-            uzivatel = uzivatel.trim(),
+            uzivatel = cleanUser,
             emailPrijemce = emailPrijemce.trim(),
             predaneCipy = cleanChips,
             typUkonu = actionType.rawValue,
@@ -1313,13 +1370,15 @@ class MainViewModel(
                 val html = HandoverProtocolFormatter.buildHtmlDocument(
                     record = savedRecord,
                     template = template,
-                    chipsById = portalDb.cipyById
+                    chipsById = portalDb.cipyById,
+                    allCipy = portalDb.cipy
                 )
                 val subject = HandoverProtocolFormatter.buildEmailSubject(template, savedRecord)
                 val body = HandoverProtocolFormatter.buildEmailBodyText(
                     record = savedRecord,
                     template = template,
-                    chipsById = portalDb.cipyById
+                    chipsById = portalDb.cipyById,
+                    allCipy = portalDb.cipy
                 )
                 handoverDraftFlow.value = null
                 handoverPreviewFlow.value = HandoverPreviewPayload(

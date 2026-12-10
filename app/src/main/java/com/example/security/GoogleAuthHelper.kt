@@ -68,19 +68,38 @@ object GoogleAuthHelper {
             return
         }
 
-        val googleIdOption = GetGoogleIdOption.Builder()
-            .setFilterByAuthorizedAccounts(true)
-            .setServerClientId(clientId)
-            .setAutoSelectEnabled(true)
-            .build()
-        val request = GetCredentialRequest.Builder()
-            .addCredentialOption(googleIdOption)
-            .build()
-
         scope.launch {
+            val activityOrContext = context.findActivity() ?: context
+            val authorizedRequest = GetCredentialRequest.Builder()
+                .addCredentialOption(
+                    GetGoogleIdOption.Builder()
+                        .setFilterByAuthorizedAccounts(true)
+                        .setServerClientId(clientId)
+                        .setAutoSelectEnabled(true)
+                        .build()
+                )
+                .build()
+
+            val credential = try {
+                credentialManager.getCredential(activityOrContext, authorizedRequest).credential
+            } catch (_: Exception) {
+                try {
+                    val fallbackRequest = GetCredentialRequest.Builder()
+                        .addCredentialOption(
+                            GetGoogleIdOption.Builder()
+                                .setFilterByAuthorizedAccounts(false)
+                                .setServerClientId(clientId)
+                                .setAutoSelectEnabled(true)
+                                .build()
+                        )
+                        .build()
+                    credentialManager.getCredential(activityOrContext, fallbackRequest).credential
+                } catch (_: Exception) {
+                    null
+                }
+            }
+
             try {
-                val activityOrContext = context.findActivity() ?: context
-                val credential = credentialManager.getCredential(activityOrContext, request).credential
                 if (credential is CustomCredential && credential.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
                     val token = GoogleIdTokenCredential.createFrom(credential.data).idToken
                     Firebase.auth.signInWithCredential(

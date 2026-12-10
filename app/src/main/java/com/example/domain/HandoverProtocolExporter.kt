@@ -7,6 +7,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.pdf.PdfDocument
 import android.net.Uri
@@ -85,9 +86,10 @@ object HandoverProtocolExporter {
         context: Context,
         record: PredavaciProtokolRecord,
         template: PredavaciFormularTemplate,
-        chipsById: Map<String, CipDocument>
+        chipsById: Map<String, CipDocument>,
+        allCipy: Collection<CipDocument> = chipsById.values
     ): Result<Uri> = runCatching {
-        val pdfFile = createPdfFile(context, record, template, chipsById)
+        val pdfFile = createPdfFile(context, record, template, chipsById, allCipy)
         val uri = FileProvider.getUriForFile(
             context,
             "${context.packageName}.fileprovider",
@@ -112,7 +114,8 @@ object HandoverProtocolExporter {
         context: Context,
         record: PredavaciProtokolRecord,
         template: PredavaciFormularTemplate,
-        chipsById: Map<String, CipDocument>
+        chipsById: Map<String, CipDocument>,
+        allCipy: Collection<CipDocument> = chipsById.values
     ): File {
         val dir = File(context.cacheDir, "protocols").apply { mkdirs() }
         pruneOldProtocolPdfs(dir)
@@ -127,6 +130,7 @@ object HandoverProtocolExporter {
             record = record,
             template = template,
             chipsById = chipsById,
+            allCipy = allCipy,
             logoBitmap = logoBitmap,
             totalPages = 1
         )
@@ -137,6 +141,7 @@ object HandoverProtocolExporter {
             record = record,
             template = template,
             chipsById = chipsById,
+            allCipy = allCipy,
             logoBitmap = logoBitmap,
             totalPages = totalPages
         )
@@ -152,11 +157,12 @@ object HandoverProtocolExporter {
         record: PredavaciProtokolRecord,
         template: PredavaciFormularTemplate,
         chipsById: Map<String, CipDocument>,
+        allCipy: Collection<CipDocument>,
         logoBitmap: Bitmap?,
         totalPages: Int
     ): Int {
-        val primaryColor = parseAndroidColor(template.vzhled.primarniBarva, Color.rgb(15, 41, 74))
-        val accentColor = parseAndroidColor(template.vzhled.akcentBarva, Color.rgb(29, 78, 216))
+        val primaryColor = parseAndroidColor(template.vzhled.primarniBarva, Color.rgb(15, 61, 110))
+        val accentColor = parseAndroidColor(template.vzhled.akcentBarva, Color.rgb(147, 197, 253))
 
         val pageWidth = 595 // A4 portrait at 72 DPI
         val pageHeight = 842
@@ -169,14 +175,32 @@ object HandoverProtocolExporter {
             color = Color.rgb(248, 250, 252)
             style = Paint.Style.FILL
         }
+        val whiteFillPaint = Paint().apply {
+            color = Color.WHITE
+            style = Paint.Style.FILL
+        }
+        val activeRowBgPaint = Paint().apply {
+            color = Color.rgb(240, 253, 244)
+            style = Paint.Style.FILL
+        }
+        val deactivatedRowBgPaint = Paint().apply {
+            color = Color.rgb(255, 241, 242)
+            style = Paint.Style.FILL
+        }
         val tableHeaderBgPaint = Paint().apply {
             color = Color.rgb(241, 245, 249)
             style = Paint.Style.FILL
         }
+        val primaryFillPaint = Paint().apply {
+            color = primaryColor
+            style = Paint.Style.FILL
+            isAntiAlias = true
+        }
         val borderPaint = Paint().apply {
             color = primaryColor
             style = Paint.Style.STROKE
-            strokeWidth = 1.5f
+            strokeWidth = 1.4f
+            isAntiAlias = true
         }
         val headerLinePaint = Paint().apply {
             color = primaryColor
@@ -191,59 +215,92 @@ object HandoverProtocolExporter {
             color = primaryColor
             style = Paint.Style.FILL
         }
-        val accentPaint = Paint().apply {
-            color = accentColor
-            textSize = 8.5f
+        val badgeTextPaint = Paint().apply {
+            color = Color.WHITE
+            textSize = 9.5f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            isAntiAlias = true
+        }
+        val eyebrowPaint = Paint().apply {
+            color = primaryColor
+            textSize = 7.5f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             isAntiAlias = true
         }
         val titlePaint = Paint().apply {
             color = primaryColor
-            textSize = 14f
+            textSize = 13.5f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            isAntiAlias = true
+        }
+        val subtitlePaint = Paint().apply {
+            color = Color.rgb(51, 65, 85)
+            textSize = 8.5f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             isAntiAlias = true
         }
         val sectionPaint = Paint().apply {
             color = primaryColor
-            textSize = 9.5f
+            textSize = 9f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             isAntiAlias = true
         }
         val bodyPaint = TextPaint().apply {
             color = Color.rgb(15, 23, 42)
-            textSize = 9.5f
+            textSize = 8.8f
             isAntiAlias = true
         }
         val boldBodyPaint = TextPaint().apply {
             color = Color.rgb(15, 23, 42)
-            textSize = 9.5f
+            textSize = 8.8f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             isAntiAlias = true
         }
         val mutedPaint = TextPaint().apply {
             color = Color.rgb(71, 85, 105)
-            textSize = 8.5f
+            textSize = 8f
             isAntiAlias = true
         }
         val activeStatusPaint = TextPaint().apply {
             color = Color.rgb(4, 120, 87)
-            textSize = 8.5f
+            textSize = 8.2f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             isAntiAlias = true
         }
         val deactivatedStatusPaint = TextPaint().apply {
             color = Color.rgb(185, 28, 28)
-            textSize = 8.5f
+            textSize = 8.2f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             isAntiAlias = true
         }
 
-        val dateStr = HandoverProtocolFormatter.formatTimestamp(record.sentAtMillis)
-        val actionLabel = HandoverActionType.fromRaw(record.typUkonu).labelCs
+        val dateOnlyStr = HandoverProtocolFormatter.formatDateOnly(record.sentAtMillis)
+        val timeOnlyStr = HandoverProtocolFormatter.formatTimeOnly(record.sentAtMillis)
+        val dateStr = "$dateOnlyStr $timeOnlyStr"
+        val issuedDateTimeHod = "$dateOnlyStr · $timeOnlyStr hod."
+
+        val cleanUzivatel = PredavaciProtokolRecord.deduplicateUserName(record.uzivatel)
+        val actionType = HandoverActionType.fromRaw(record.typUkonu)
+        val isPredani = actionType == HandoverActionType.PREDANI
         val docTitle = record.nazevProtokolu.ifBlank { template.nazev }
         val cpDisplay = record.cp.ifBlank { "—" }
         val prostorDisplay = record.prostor.ifBlank { "—" }
-        val uzivatelDisplay = record.uzivatel.ifBlank { "—" }
+        val uzivatelDisplay = cleanUzivatel.ifBlank { "—" }
+        val dumDisplay = template.formatDumLabel(record.cp)
+        val prostorWithBytDisplay = HandoverProtocolFormatter.formatProstorWithBytId(record.prostor, record.bytId)
+        val uzivatelWithEmailDisplay = if (record.emailPrijemce.isNotBlank()) {
+            "$uzivatelDisplay (${record.emailPrijemce.trim()})"
+        } else {
+            uzivatelDisplay
+        }
+
+        val resolved = HandoverProtocolFormatter.resolveUnitChips(record, chipsById, allCipy)
+        val formattedDeclaration = template.formatDeclarationText(
+            prostor = prostorWithBytDisplay,
+            dum = dumDisplay,
+            uzivatel = cleanUzivatel,
+            cp = record.cp
+        )
 
         var pageNumber = 0
         var currentPage: PdfDocument.Page? = null
@@ -262,35 +319,55 @@ object HandoverProtocolExporter {
             val headerStartY = margin
             var hy = headerStartY + 8f
 
-            // Estimate header height first for background/border
             val logoTargetHeight = if (logoBitmap != null && logoBitmap.width > 0 && logoBitmap.height > 0) {
-                val targetWidth = template.vzhled.logoSirkaPx.coerceIn(48, 180).toFloat()
+                val targetWidth = template.vzhled.logoSirkaPx.coerceIn(32, 160).toFloat()
                 val ratio = logoBitmap.height.toFloat() / logoBitmap.width.toFloat()
-                (targetWidth * ratio).coerceAtMost(38f)
+                (targetWidth * ratio).coerceAtMost(34f)
             } else {
-                0f
+                16f // height for BDS badge
             }
-            val orgHeight = if (template.hlavickaOrganizace.isNotBlank()) 13f else 0f
+            val orgHeight = if (template.hlavickaOrganizace.isNotBlank()) 12f else 0f
             val headerHeight = 8f +
-                (if (logoTargetHeight > 0f) logoTargetHeight + 5f else 0f) +
+                logoTargetHeight + 4f +
+                11f + // eyebrow BDS PORTÁL · EVIDENCE PŘÍSTUPOVÝCH ČIPŮ
+                16f + // main doc title
                 orgHeight +
-                18f + // doc title
-                18f   // identification summary strip
+                18f   // compact identification strip
 
             if (c != null) {
                 c.drawRect(margin, headerStartY, pageWidth - margin, headerStartY + headerHeight, headerBgPaint)
                 c.drawRect(margin, headerStartY, pageWidth - margin, headerStartY + headerHeight, borderPaint)
 
-                // Page number in top-right of repeating header
+                // Top-right "Datum vystavení" box + Page number
                 val pageText = "Strana $pageNumber / $totalPages"
                 c.drawText(
                     pageText,
                     pageWidth - margin - 8f - mutedPaint.measureText(pageText),
-                    headerStartY + 13f,
+                    headerStartY + 11f,
                     mutedPaint
                 )
 
-                if (logoBitmap != null && logoTargetHeight > 0f) {
+                val issuedBoxW = 132f
+                val issuedBoxH = 26f
+                val issuedBoxLeft = pageWidth - margin - 8f - issuedBoxW
+                val issuedBoxTop = headerStartY + 15f
+                c.drawRoundRect(
+                    RectF(issuedBoxLeft, issuedBoxTop, issuedBoxLeft + issuedBoxW, issuedBoxTop + issuedBoxH),
+                    4f,
+                    4f,
+                    whiteFillPaint
+                )
+                c.drawRoundRect(
+                    RectF(issuedBoxLeft, issuedBoxTop, issuedBoxLeft + issuedBoxW, issuedBoxTop + issuedBoxH),
+                    4f,
+                    4f,
+                    borderPaint
+                )
+                c.drawText("DATUM VYSTAVENÍ", issuedBoxLeft + 6f, issuedBoxTop + 10f, mutedPaint)
+                c.drawText(issuedDateTimeHod, issuedBoxLeft + 6f, issuedBoxTop + 21f, sectionPaint)
+
+                // Logo or BDS badge
+                if (logoBitmap != null && logoBitmap.width > 0 && logoBitmap.height > 0) {
                     val ratio = logoBitmap.height.toFloat() / logoBitmap.width.toFloat()
                     val scaledWidth = logoTargetHeight / ratio
                     val logoLeft = if (template.vzhled.isLogoCentered) {
@@ -305,19 +382,31 @@ object HandoverProtocolExporter {
                         (hy + logoTargetHeight).toInt()
                     )
                     c.drawBitmap(logoBitmap, null, destRect, null)
-                    hy += logoTargetHeight + 5f
-                }
-
-                if (template.hlavickaOrganizace.isNotBlank()) {
-                    val orgText = template.hlavickaOrganizace.uppercase()
-                    val xPos = if (template.vzhled.isLogoCentered) {
-                        (pageWidth - accentPaint.measureText(orgText)) / 2f
+                } else {
+                    val badgeW = 36f
+                    val badgeLeft = if (template.vzhled.isLogoCentered) {
+                        (pageWidth - badgeW) / 2f
                     } else {
                         margin + 10f
                     }
-                    c.drawText(orgText, xPos.coerceAtLeast(margin + 10f), hy + 8f, accentPaint)
-                    hy += 13f
+                    c.drawRoundRect(
+                        RectF(badgeLeft, hy, badgeLeft + badgeW, hy + 15f),
+                        3f,
+                        3f,
+                        primaryFillPaint
+                    )
+                    c.drawText("BDS", badgeLeft + 7f, hy + 11f, badgeTextPaint)
                 }
+                hy += logoTargetHeight + 4f
+
+                val eyebrowText = "BDS PORTÁL · EVIDENCE PŘÍSTUPOVÝCH ČIPŮ"
+                val eyebrowX = if (template.vzhled.isLogoCentered) {
+                    (pageWidth - eyebrowPaint.measureText(eyebrowText)) / 2f
+                } else {
+                    margin + 10f
+                }
+                c.drawText(eyebrowText, eyebrowX.coerceAtLeast(margin + 10f), hy + 8f, eyebrowPaint)
+                hy += 11f
 
                 val titleX = if (template.vzhled.isLogoCentered) {
                     (pageWidth - titlePaint.measureText(docTitle)) / 2f
@@ -325,26 +414,30 @@ object HandoverProtocolExporter {
                     margin + 10f
                 }
                 c.drawText(docTitle, titleX.coerceAtLeast(margin + 10f), hy + 12f, titlePaint)
-                hy += 18f
+                hy += 16f
 
-                // Identification summary strip inside repeating header
+                if (template.hlavickaOrganizace.isNotBlank()) {
+                    val orgText = template.hlavickaOrganizace
+                    val xPos = if (template.vzhled.isLogoCentered) {
+                        (pageWidth - subtitlePaint.measureText(orgText)) / 2f
+                    } else {
+                        margin + 10f
+                    }
+                    c.drawText(orgText, xPos.coerceAtLeast(margin + 10f), hy + 9f, subtitlePaint)
+                    hy += 12f
+                }
+
+                // Compact identification strip inside repeating header
                 c.drawLine(margin + 8f, hy, pageWidth - margin - 8f, hy, dividerPaint)
-                val rightSummary = "$actionLabel • $dateStr"
-                val rightWidth = mutedPaint.measureText(rightSummary)
-                val maxSummaryWidth = (pageWidth - margin * 2 - 28f - rightWidth).coerceAtLeast(100f)
-                val idSummary = TextUtils.ellipsize(
-                    "Vchod č.p. $cpDisplay • $prostorDisplay • $uzivatelDisplay",
+                val stripSummary =
+                    "Vchod (č.p.): $cpDisplay  |  Prostor: $prostorDisplay  |  Uživatel: $uzivatelDisplay  |  Vystaveno: $dateStr"
+                val safeStrip = TextUtils.ellipsize(
+                    stripSummary,
                     boldBodyPaint,
-                    maxSummaryWidth,
+                    pageWidth - margin * 2 - 20f,
                     TextUtils.TruncateAt.END
                 ).toString()
-                c.drawText(idSummary, margin + 10f, hy + 12f, boldBodyPaint)
-                c.drawText(
-                    rightSummary,
-                    pageWidth - margin - 10f - rightWidth,
-                    hy + 12f,
-                    mutedPaint
-                )
+                c.drawText(safeStrip, margin + 10f, hy + 12f, boldBodyPaint)
 
                 c.drawLine(
                     margin,
@@ -356,7 +449,12 @@ object HandoverProtocolExporter {
 
                 // Footer on every page
                 c.drawLine(margin, footerTopY, pageWidth - margin, footerTopY, dividerPaint)
-                c.drawText("BDS INFO čip • bds-portal-b2278 • ${record.odeslanoZ}", margin, footerTopY + 11f, mutedPaint)
+                c.drawText(
+                    "BDS PORTÁL · ${record.odeslanoZ} (bds-portal-b2278)",
+                    margin,
+                    footerTopY + 11f,
+                    mutedPaint
+                )
                 val footerRight = "$prostorDisplay (č.p. $cpDisplay) • Strana $pageNumber / $totalPages"
                 c.drawText(
                     footerRight,
@@ -366,173 +464,388 @@ object HandoverProtocolExporter {
                 )
             }
 
-            return headerStartY + headerHeight + 12f
+            return headerStartY + headerHeight + 10f
         }
 
-        fun drawChipsHeader(yStart: Float): Float {
-            val rowH = 16f
+        // Column X offsets for 6-column unit chip tables (total width = 527pt from margin=34 to 561)
+        val colSysIdX = margin + 4f       // width ~45
+        val colCardX = margin + 52f       // width ~100
+        val colOznaceniX = margin + 154f  // width ~92
+        val colPlatnostX = margin + 248f  // width ~86
+        val colStavX = margin + 336f      // width ~105
+        val colPoznamkaX = margin + 443f  // width ~80
+
+        fun drawUnitChipsHeader(yStart: Float): Float {
+            val rowH = 15f
             canvas?.let { c ->
                 c.drawRect(margin, yStart, pageWidth - margin, yStart + rowH, tableHeaderBgPaint)
                 c.drawRect(margin, yStart, pageWidth - margin, yStart + rowH, dividerPaint)
-                c.drawText("#", margin + 8f, yStart + 11.5f, sectionPaint)
-                c.drawText("Číslo čipu", margin + 32f, yStart + 11.5f, sectionPaint)
-                c.drawText("Označení / kategorie", margin + 170f, yStart + 11.5f, sectionPaint)
-                c.drawText("Stav", pageWidth - margin - 82f, yStart + 11.5f, sectionPaint)
+                c.drawText("ID sys.", colSysIdX, yStart + 10.5f, sectionPaint)
+                c.drawText("Číslo čipu (Wiegand)", colCardX, yStart + 10.5f, sectionPaint)
+                c.drawText("Označení", colOznaceniX, yStart + 10.5f, sectionPaint)
+                c.drawText("Platnost", colPlatnostX, yStart + 10.5f, sectionPaint)
+                c.drawText("Stav / úkon", colStavX, yStart + 10.5f, sectionPaint)
+                c.drawText("Poznámka", colPoznamkaX, yStart + 10.5f, sectionPaint)
             }
             return yStart + rowH
         }
 
-        var y = startNextPage()
-
-        // 1. Compact 2-column identification section
-        canvas?.drawText("IDENTIFIKAČNÍ ÚDAJE", margin, y + 9f, sectionPaint)
-        y += 13f
-        val metaPairs = listOf(
-            Triple("Vchod (č.p.):", cpDisplay, "ID bytu:" to record.bytId.ifBlank { "—" }),
-            Triple("Prostor / byt:", prostorDisplay, "Uživatel:" to uzivatelDisplay),
-            Triple("E-mail:", record.emailPrijemce.ifBlank { "—" }, "Odesláno z:" to record.odeslanoZ)
-        )
-        val halfWidth = (pageWidth - margin * 2) / 2f
-        val maxCellValueWidth = (halfWidth - 74f).coerceAtLeast(60f)
-        metaPairs.forEach { (leftLabel, leftVal, rightPair) ->
-            val rowH = 14f
-            canvas?.let { c ->
-                c.drawRect(margin, y, margin + halfWidth, y + rowH, dividerPaint)
-                c.drawRect(margin + halfWidth, y, pageWidth - margin, y + rowH, dividerPaint)
-                val safeLeftVal = TextUtils.ellipsize(
-                    leftVal,
-                    boldBodyPaint,
-                    maxCellValueWidth,
-                    TextUtils.TruncateAt.END
-                ).toString()
-                val safeRightVal = TextUtils.ellipsize(
-                    rightPair.second,
-                    boldBodyPaint,
-                    maxCellValueWidth,
-                    TextUtils.TruncateAt.END
-                ).toString()
-                c.drawText(leftLabel, margin + 5f, y + 10.5f, mutedPaint)
-                c.drawText(safeLeftVal, margin + 68f, y + 10.5f, boldBodyPaint)
-                c.drawText(rightPair.first, margin + halfWidth + 5f, y + 10.5f, mutedPaint)
-                c.drawText(safeRightVal, margin + halfWidth + 68f, y + 10.5f, boldBodyPaint)
-            }
-            y += rowH
-        }
-        y += 10f
-
-        // 2. Chips table (all chips, paginated cleanly with repeating headers)
-        canvas?.drawText("PŘEDANÉ / VRÁCENÉ ČIPY (${record.predaneCipy.size})", margin, y + 9f, sectionPaint)
-        y += 13f
-        y = drawChipsHeader(y)
-
-        if (record.predaneCipy.isEmpty()) {
-            val rowH = 16f
-            canvas?.let { c ->
-                c.drawRect(margin, y, pageWidth - margin, y + rowH, dividerPaint)
-                c.drawText("Nebyly vybrány žádné čipy.", margin + 8f, y + 11.5f, mutedPaint)
-            }
-            y += rowH
-        } else {
-            record.predaneCipy.forEachIndexed { idx, chipId ->
-                val rowH = 15.5f
-                if (y + rowH > maxContentY) {
-                    y = startNextPage()
-                    canvas?.drawText("PŘEDANÉ / VRÁCENÉ ČIPY (pokračování)", margin, y + 9f, sectionPaint)
-                    y += 13f
-                    y = drawChipsHeader(y)
-                }
-                val chip = chipsById[chipId]
-                val designation = chip?.puvodniOznaceni?.ifBlank { "—" } ?: "—"
-                val category = chip?.resolvedKategorie?.labelCs ?: "—"
-                val statusLabel = when {
-                    chip == null -> "Nový / externí"
-                    chip.aktivni -> "AKTIVNÍ"
-                    else -> "DEAKTIVOVÁN"
-                }
-                val statusPaint = when {
-                    chip == null -> mutedPaint
-                    chip.aktivni -> activeStatusPaint
-                    else -> deactivatedStatusPaint
-                }
-                canvas?.let { c ->
-                    c.drawRect(margin, y, pageWidth - margin, y + rowH, dividerPaint)
-                    c.drawText("${idx + 1}", margin + 8f, y + 11f, mutedPaint)
-                    c.drawText(chipId, margin + 32f, y + 11f, boldBodyPaint)
-                    val maxDescWidth = (pageWidth - margin - 88f) - (margin + 170f)
-                    val descText = TextUtils.ellipsize(
-                        "$designation ($category)",
-                        bodyPaint,
-                        maxDescWidth,
-                        TextUtils.TruncateAt.END
-                    ).toString()
-                    c.drawText(descText, margin + 170f, y + 11f, bodyPaint)
-                    c.drawText(statusLabel, pageWidth - margin - 82f, y + 11f, statusPaint)
-                }
-                y += rowH
-            }
-        }
-        y += 10f
-
-        // 3. Optional Note (avoid break inside)
-        if (record.poznamka.isNotBlank()) {
-            val noteLayout = buildWrappedLayout(record.poznamka, contentWidth - 16, bodyPaint)
-            val noteBoxH = noteLayout.height + 12f
-            val totalNoteH = 13f + noteBoxH + 10f
-            if (y + totalNoteH > maxContentY) {
+        fun drawUnitChipsTableSection(
+            sectionTitle: String,
+            chips: List<CipDocument>,
+            isActiveTable: Boolean,
+            currentY: Float
+        ): Float {
+            var y = currentY
+            if (y + 32f > maxContentY) {
                 y = startNextPage()
             }
-            canvas?.drawText("POZNÁMKA", margin, y + 9f, sectionPaint)
-            y += 13f
-            canvas?.let { c ->
-                c.drawRect(margin, y, pageWidth - margin, y + noteBoxH, headerBgPaint)
-                c.drawRect(margin, y, pageWidth - margin, y + noteBoxH, dividerPaint)
-                c.drawRect(margin, y, margin + 3f, y + noteBoxH, accentBarPaint)
-                c.save()
-                c.translate(margin + 10f, y + 6f)
-                noteLayout.draw(c)
-                c.restore()
+            canvas?.drawText(sectionTitle, margin, y + 9f, sectionPaint)
+            y += 12f
+            y = drawUnitChipsHeader(y)
+
+            if (chips.isEmpty()) {
+                val rowH = 15f
+                canvas?.let { c ->
+                    c.drawRect(margin, y, pageWidth - margin, y + rowH, dividerPaint)
+                    val emptyMsg = if (isActiveTable) {
+                        "Žádné aktivní čipy jednotky."
+                    } else {
+                        "Žádné deaktivované čipy jednotky."
+                    }
+                    c.drawText(emptyMsg, margin + 8f, y + 10.5f, mutedPaint)
+                }
+                y += rowH
+            } else {
+                chips.forEach { chip ->
+                    val rowH = 15f
+                    if (y + rowH > maxContentY) {
+                        y = startNextPage()
+                        canvas?.drawText("$sectionTitle (pokračování)", margin, y + 9f, sectionPaint)
+                        y += 12f
+                        y = drawUnitChipsHeader(y)
+                    }
+                    val affected = HandoverProtocolFormatter.isChipAffected(chip, resolved.affectedNormalizedSet)
+                    val sysIdStr = if (chip.systemId > 0L) "#${chip.systemId}" else "—"
+                    val designation = chip.puvodniOznaceni.ifBlank { if (isActiveTable) "—" else "deaktivován" }
+                    val validity = HandoverProtocolFormatter.formatValidityRange(chip)
+                    val note = chip.poznamka.ifBlank { "—" }
+
+                    val statusText = if (isActiveTable) {
+                        when {
+                            affected && isPredani -> "Aktivní • Předávaný"
+                            affected && !isPredani -> "Aktivní • Odebíraný"
+                            else -> "Aktivní"
+                        }
+                    } else {
+                        when {
+                            affected && !isPredani -> "Deaktivován • Odebrán"
+                            affected && isPredani -> "Deaktivován • Předán"
+                            else -> "Deaktivován"
+                        }
+                    }
+                    val statusPaint = when {
+                        affected && isPredani -> activeStatusPaint
+                        affected && !isPredani -> deactivatedStatusPaint
+                        isActiveTable -> activeStatusPaint
+                        else -> deactivatedStatusPaint
+                    }
+
+                    canvas?.let { c ->
+                        if (affected) {
+                            c.drawRect(
+                                margin,
+                                y,
+                                pageWidth - margin,
+                                y + rowH,
+                                if (isActiveTable) activeRowBgPaint else deactivatedRowBgPaint
+                            )
+                        }
+                        c.drawRect(margin, y, pageWidth - margin, y + rowH, dividerPaint)
+                        c.drawText(sysIdStr, colSysIdX, y + 10.5f, mutedPaint)
+                        c.drawText(chip.kartaCislo, colCardX, y + 10.5f, boldBodyPaint)
+                        val safeOznaceni = TextUtils.ellipsize(designation, bodyPaint, 88f, TextUtils.TruncateAt.END).toString()
+                        c.drawText(safeOznaceni, colOznaceniX, y + 10.5f, bodyPaint)
+                        val safeValidity = TextUtils.ellipsize(validity, bodyPaint, 82f, TextUtils.TruncateAt.END).toString()
+                        c.drawText(safeValidity, colPlatnostX, y + 10.5f, bodyPaint)
+                        val safeStatus = TextUtils.ellipsize(statusText, statusPaint, 102f, TextUtils.TruncateAt.END).toString()
+                        c.drawText(safeStatus, colStavX, y + 10.5f, statusPaint)
+                        val safeNote = TextUtils.ellipsize(note, mutedPaint, 78f, TextUtils.TruncateAt.END).toString()
+                        c.drawText(safeNote, colPoznamkaX, y + 10.5f, mutedPaint)
+                    }
+                    y += rowH
+                }
             }
-            y += noteBoxH + 10f
+            return y + 8f
         }
 
-        // 4. Atomic Declaration + Signatures block (always kept together on same page!)
-        val declLayout = buildWrappedLayout(template.textProhlaseni, contentWidth - 16, bodyPaint)
-        val declBoxH = declLayout.height + 12f
-        val signaturesBlockH = 34f + 16f
-        val atomicBlockH = 13f + declBoxH + signaturesBlockH
+        var y = startNextPage()
 
-        if (y + atomicBlockH > maxContentY) {
-            y = startNextPage()
-        }
+        val orderedKeys = template.orderedPrintSectionKeys()
+        var idGridRendered = false
 
-        canvas?.drawText("PROHLÁŠENÍ", margin, y + 9f, sectionPaint)
-        y += 13f
-        canvas?.let { c ->
-            c.drawRect(margin, y, pageWidth - margin, y + declBoxH, headerBgPaint)
-            c.drawRect(margin, y, pageWidth - margin, y + declBoxH, dividerPaint)
-            c.drawRect(margin, y, margin + 3f, y + declBoxH, accentBarPaint)
-            c.save()
-            c.translate(margin + 10f, y + 6f)
-            declLayout.draw(c)
-            c.restore()
-        }
-        y += declBoxH + 34f
+        for (sectionKey in orderedKeys) {
+            when (sectionKey) {
+                "dum", "prostor", "uzivatel", "datumACas" -> {
+                    if (!idGridRendered) {
+                        idGridRendered = true
+                        if (y + 45f > maxContentY) y = startNextPage()
+                        canvas?.drawText("IDENTIFIKAČNÍ ÚDAJE JEDNOTKY", margin, y + 9f, sectionPaint)
+                        y += 12f
+                        val metaPairs = listOf(
+                            Triple(
+                                "Pro dům / vchod:",
+                                dumDisplay,
+                                "Číslo bytu / jednotky:" to prostorWithBytDisplay
+                            ),
+                            Triple(
+                                "Jméno vlastníka / uživatele:",
+                                uzivatelWithEmailDisplay,
+                                "Datum a čas vystavení:" to issuedDateTimeHod
+                            )
+                        )
+                        val halfWidth = (pageWidth - margin * 2) / 2f
+                        val labelOffset = 112f
+                        val maxCellValueWidth = (halfWidth - labelOffset - 6f).coerceAtLeast(60f)
+                        metaPairs.forEach { (leftLabel, leftVal, rightPair) ->
+                            val rowH = 15f
+                            canvas?.let { c ->
+                                c.drawRect(margin, y, margin + halfWidth, y + rowH, dividerPaint)
+                                c.drawRect(margin + halfWidth, y, pageWidth - margin, y + rowH, dividerPaint)
+                                val safeLeftVal = TextUtils.ellipsize(
+                                    leftVal,
+                                    boldBodyPaint,
+                                    maxCellValueWidth,
+                                    TextUtils.TruncateAt.END
+                                ).toString()
+                                val safeRightVal = TextUtils.ellipsize(
+                                    rightPair.second,
+                                    boldBodyPaint,
+                                    maxCellValueWidth,
+                                    TextUtils.TruncateAt.END
+                                ).toString()
+                                c.drawText(leftLabel, margin + 5f, y + 10.5f, mutedPaint)
+                                c.drawText(safeLeftVal, margin + labelOffset, y + 10.5f, boldBodyPaint)
+                                c.drawText(rightPair.first, margin + halfWidth + 5f, y + 10.5f, mutedPaint)
+                                c.drawText(safeRightVal, margin + halfWidth + labelOffset, y + 10.5f, boldBodyPaint)
+                            }
+                            y += rowH
+                        }
+                        y += 8f
+                    }
+                }
 
-        val sigLineWidth = 195f
-        canvas?.let { c ->
-            c.drawLine(margin, y, margin + sigLineWidth, y, dividerPaint)
-            c.drawText("Předal / Správce", margin + 52f, y + 12f, mutedPaint)
+                "typUkonu" -> {
+                    if (y + 32f > maxContentY) y = startNextPage()
+                    canvas?.drawText("PŘEDMĚT ÚKONU", margin, y + 9f, sectionPaint)
+                    y += 12f
+                    val rowH = 18f
+                    canvas?.let { c ->
+                        c.drawRect(margin, y, pageWidth - margin, y + rowH, headerBgPaint)
+                        c.drawRect(margin, y, pageWidth - margin, y + rowH, dividerPaint)
+                        val predaniMark = if (isPredani) "[✓] Předání čipu" else "[ ] Předání čipu"
+                        val vraceniMark = if (!isPredani) {
+                            "[✓] Odebrání / deaktivace čipu"
+                        } else {
+                            "[ ] Odebrání / deaktivace čipu"
+                        }
+                        c.drawText(
+                            predaniMark,
+                            margin + 10f,
+                            y + 12f,
+                            if (isPredani) activeStatusPaint else mutedPaint
+                        )
+                        c.drawText(
+                            vraceniMark,
+                            margin + 180f,
+                            y + 12f,
+                            if (!isPredani) deactivatedStatusPaint else mutedPaint
+                        )
+                    }
+                    y += rowH + 8f
+                }
 
-            val rightSigStart = pageWidth - margin - sigLineWidth
-            c.drawLine(rightSigStart, y, pageWidth - margin, y, dividerPaint)
-            val receiverText = TextUtils.ellipsize(
-                "Převzal / Uživatel ($uzivatelDisplay)",
-                mutedPaint,
-                sigLineWidth,
-                TextUtils.TruncateAt.END
-            ).toString()
-            val rx = rightSigStart + ((sigLineWidth - mutedPaint.measureText(receiverText)) / 2f).coerceAtLeast(0f)
-            c.drawText(receiverText, rx, y + 12f, mutedPaint)
+                "dotceneCipy" -> {
+                    val prefix = if (isPredani) "Předávaný" else "Odebíraný"
+                    val affectedText = if (resolved.affectedChipCodes.isEmpty()) {
+                        "Nebyly vybrány žádné čipy"
+                    } else {
+                        resolved.affectedChipCodes.joinToString("   •   ") { "$prefix: $it" }
+                    }
+                    val affectedLayout = buildWrappedLayout(
+                        affectedText,
+                        contentWidth - 20,
+                        if (isPredani) activeStatusPaint else deactivatedStatusPaint
+                    )
+                    val boxH = affectedLayout.height + 12f
+                    val summaryRowH = 16f
+                    if (y + 12f + boxH + summaryRowH + 12f > maxContentY) {
+                        y = startNextPage()
+                    }
+                    canvas?.drawText(
+                        "DOTČENÉ ČIPY V TOMTO ÚKONU (${resolved.affectedChipCodes.size} KS)",
+                        margin,
+                        y + 9f,
+                        sectionPaint
+                    )
+                    y += 12f
+                    canvas?.let { c ->
+                        c.drawRect(margin, y, pageWidth - margin, y + boxH, headerBgPaint)
+                        c.drawRect(margin, y, pageWidth - margin, y + boxH, borderPaint)
+                        c.save()
+                        c.translate(margin + 10f, y + 6f)
+                        affectedLayout.draw(c)
+                        c.restore()
+                    }
+                    y += boxH + 4f
+
+                    // 3-column summary counts
+                    val thirdW = (pageWidth - margin * 2) / 3f
+                    canvas?.let { c ->
+                        c.drawRect(margin, y, margin + thirdW, y + summaryRowH, headerBgPaint)
+                        c.drawRect(margin, y, margin + thirdW, y + summaryRowH, dividerPaint)
+                        c.drawText(
+                            "Celkem čipů jednotky (${resolved.allUnitChips.size} ks)",
+                            margin + 8f,
+                            y + 11f,
+                            boldBodyPaint
+                        )
+
+                        c.drawRect(margin + thirdW, y, margin + thirdW * 2, y + summaryRowH, activeRowBgPaint)
+                        c.drawRect(margin + thirdW, y, margin + thirdW * 2, y + summaryRowH, dividerPaint)
+                        c.drawText(
+                            "Aktivní čipy (${resolved.activeChips.size} ks)",
+                            margin + thirdW + 8f,
+                            y + 11f,
+                            activeStatusPaint
+                        )
+
+                        c.drawRect(margin + thirdW * 2, y, pageWidth - margin, y + summaryRowH, deactivatedRowBgPaint)
+                        c.drawRect(margin + thirdW * 2, y, pageWidth - margin, y + summaryRowH, dividerPaint)
+                        c.drawText(
+                            "Deaktivované čipy (${resolved.deactivatedChips.size} ks)",
+                            margin + thirdW * 2 + 8f,
+                            y + 11f,
+                            deactivatedStatusPaint
+                        )
+                    }
+                    y += summaryRowH + 8f
+                }
+
+                "aktivniCipy" -> {
+                    y = drawUnitChipsTableSection(
+                        sectionTitle = "AKTIVNÍ ČIPY JEDNOTKY (${resolved.activeChips.size} KS)",
+                        chips = resolved.activeChips,
+                        isActiveTable = true,
+                        currentY = y
+                    )
+                }
+
+                "deaktivovaneCipy" -> {
+                    y = drawUnitChipsTableSection(
+                        sectionTitle = "DEAKTIVOVANÉ ČIPY JEDNOTKY (${resolved.deactivatedChips.size} KS)",
+                        chips = resolved.deactivatedChips,
+                        isActiveTable = false,
+                        currentY = y
+                    )
+                }
+
+                "poznamka" -> {
+                    val hasNote = record.poznamka.isNotBlank()
+                    val noteLayout = if (hasNote) {
+                        buildWrappedLayout(record.poznamka, contentWidth - 16, bodyPaint)
+                    } else {
+                        null
+                    }
+                    val noteBoxH = if (noteLayout != null) noteLayout.height + 12f else 22f
+                    val totalNoteH = 12f + noteBoxH + 8f
+                    if (y + totalNoteH > maxContentY) {
+                        y = startNextPage()
+                    }
+                    canvas?.drawText("POZNÁMKA K PŘEDÁNÍ / ODEBRÁNÍ ČIPU", margin, y + 9f, sectionPaint)
+                    y += 12f
+                    canvas?.let { c ->
+                        c.drawRect(margin, y, pageWidth - margin, y + noteBoxH, headerBgPaint)
+                        c.drawRect(margin, y, pageWidth - margin, y + noteBoxH, dividerPaint)
+                        c.drawRect(margin, y, margin + 3f, y + noteBoxH, accentBarPaint)
+                        if (noteLayout != null) {
+                            c.save()
+                            c.translate(margin + 10f, y + 6f)
+                            noteLayout.draw(c)
+                            c.restore()
+                        } else {
+                            c.drawLine(
+                                margin + 10f,
+                                y + noteBoxH - 6f,
+                                pageWidth - margin - 10f,
+                                y + noteBoxH - 6f,
+                                dividerPaint
+                            )
+                        }
+                    }
+                    y += noteBoxH + 8f
+                }
+
+                "podpisy" -> {
+                    val declLayout = buildWrappedLayout(formattedDeclaration, contentWidth - 16, bodyPaint)
+                    val declBoxH = declLayout.height + 12f
+                    val signaturesBlockH = 44f + 16f
+                    val atomicBlockH = 12f + declBoxH + signaturesBlockH
+
+                    if (y + atomicBlockH > maxContentY) {
+                        y = startNextPage()
+                    }
+
+                    canvas?.drawText("PROHLÁŠENÍ A PODPISY", margin, y + 9f, sectionPaint)
+                    y += 12f
+                    canvas?.let { c ->
+                        c.drawRect(margin, y, pageWidth - margin, y + declBoxH, headerBgPaint)
+                        c.drawRect(margin, y, pageWidth - margin, y + declBoxH, dividerPaint)
+                        c.drawRect(margin, y, margin + 3f, y + declBoxH, accentBarPaint)
+                        c.save()
+                        c.translate(margin + 10f, y + 6f)
+                        declLayout.draw(c)
+                        c.restore()
+                    }
+                    y += declBoxH + 14f
+
+                    val sigLineWidth = 225f
+                    val rightSigStart = pageWidth - margin - sigLineWidth
+                    canvas?.let { c ->
+                        c.drawText(
+                            "Dne $dateOnlyStr v $timeOnlyStr hod.",
+                            margin,
+                            y + 8f,
+                            bodyPaint
+                        )
+                        c.drawText(
+                            "Potvrzuji převzetí / odevzdání:",
+                            rightSigStart,
+                            y + 8f,
+                            bodyPaint
+                        )
+                    }
+                    y += 28f
+
+                    canvas?.let { c ->
+                        c.drawLine(margin, y, margin + sigLineWidth, y, dividerPaint)
+                        val leftLabel = "Podpis zástupce domu / správce"
+                        val lx = margin + ((sigLineWidth - mutedPaint.measureText(leftLabel)) / 2f).coerceAtLeast(0f)
+                        c.drawText(leftLabel, lx, y + 11f, mutedPaint)
+
+                        c.drawLine(rightSigStart, y, pageWidth - margin, y, dividerPaint)
+                        val receiverText = TextUtils.ellipsize(
+                            "Podpis vlastníka / uživatele bytu ($uzivatelDisplay · $prostorDisplay)",
+                            mutedPaint,
+                            sigLineWidth,
+                            TextUtils.TruncateAt.END
+                        ).toString()
+                        val rx = rightSigStart + ((sigLineWidth - mutedPaint.measureText(receiverText)) / 2f).coerceAtLeast(0f)
+                        c.drawText(receiverText, rx, y + 11f, mutedPaint)
+                    }
+                    y += 18f
+                }
+            }
         }
 
         if (currentPage != null && document != null) {
@@ -559,7 +872,7 @@ object HandoverProtocolExporter {
         paint: TextPaint
     ): StaticLayout = StaticLayout.Builder.obtain(text, 0, text.length, paint, width.coerceAtLeast(40))
         .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-        .setLineSpacing(1.5f, 1.12f)
+        .setLineSpacing(1.4f, 1.1f)
         .build()
 
     private fun parseAndroidColor(hex: String, fallback: Int): Int =

@@ -737,7 +737,15 @@ fun HandoverProtocolDialog(
                         }
                     }
 
-                    // Declaration card (`textProhlaseni`)
+                    // Declaration card (`textProhlaseni` with {prostor}, {dum}, {uzivatel} replaced)
+                    val formattedDeclarationPreview = remember(template, prostor, selectedBytId, cp, uzivatel) {
+                        template.formatDeclarationText(
+                            prostor = prostor.ifBlank { selectedBytId },
+                            dum = template.formatDumLabel(cp),
+                            uzivatel = uzivatel,
+                            cp = cp
+                        )
+                    }
                     Surface(
                         shape = MaterialTheme.shapes.medium,
                         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
@@ -755,7 +763,7 @@ fun HandoverProtocolDialog(
                                 color = primaryColor
                             )
                             Text(
-                                text = template.textProhlaseni,
+                                text = formattedDeclarationPreview,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
@@ -821,7 +829,7 @@ fun HandoverProtocolDialog(
                     }
                     Button(
                         onClick = {
-                            val chips = selectedChipIds.distinct()
+                            val chips = selectedChipIds.distinct().take(50)
                             if (chips.isEmpty()) {
                                 validationError = "Vyberte nebo přidejte alespoň jeden čip k předání/vrácení."
                                 return@Button
@@ -870,6 +878,9 @@ fun HandoverProtocolDialog(
 @Composable
 fun HandoverPreviewDialog(
     payload: HandoverPreviewPayload,
+    liveTemplate: PredavaciFormularTemplate = payload.template,
+    liveChipsById: Map<String, CipDocument> = emptyMap(),
+    liveAllCipy: List<CipDocument> = emptyList(),
     onLaunchEmail: () -> Unit,
     onSharePdf: () -> Unit,
     onPrintOrSavePdf: (WebView) -> Unit,
@@ -878,14 +889,27 @@ fun HandoverPreviewDialog(
     val context = LocalContext.current
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
 
+    val effectiveHtml = remember(payload, liveTemplate, liveChipsById, liveAllCipy) {
+        if (liveAllCipy.isNotEmpty() || liveChipsById.isNotEmpty()) {
+            HandoverProtocolFormatter.buildHtmlDocument(
+                record = payload.record,
+                template = liveTemplate,
+                chipsById = liveChipsById,
+                allCipy = liveAllCipy
+            )
+        } else {
+            payload.htmlContent
+        }
+    }
+
     LaunchedEffect(payload.record.id, payload.autoLaunchEmail) {
         if (payload.autoLaunchEmail) {
             onLaunchEmail()
         }
     }
 
-    val primaryColor = remember(payload.template.vzhled.primarniBarva) {
-        parseComposeColor(payload.template.vzhled.primarniBarva, Color(0xFF0F294A))
+    val primaryColor = remember(liveTemplate.vzhled.primarniBarva) {
+        parseComposeColor(liveTemplate.vzhled.primarniBarva, Color(0xFF0F3D6E))
     }
 
     Dialog(
@@ -922,13 +946,13 @@ fun HandoverPreviewDialog(
                     Spacer(modifier = Modifier.width(10.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Náhled protokolu & PDF / E-mail",
+                            text = "Náhled protokolu (A4 BDS Portál) & PDF / E-mail",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
                             color = primaryColor
                         )
                         Text(
-                            text = "${payload.record.prostor.ifBlank { payload.record.bytId }} • ${payload.record.predaneCipy.size} čipů",
+                            text = "${payload.record.prostor.ifBlank { payload.record.bytId }} • ${payload.record.predaneCipy.size} dotčených čipů",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -963,7 +987,7 @@ fun HandoverPreviewDialog(
                             webViewRef = wv
                             wv.loadDataWithBaseURL(
                                 null,
-                                payload.htmlContent,
+                                effectiveHtml,
                                 "text/html",
                                 "UTF-8",
                                 null
@@ -1015,7 +1039,7 @@ fun HandoverPreviewDialog(
                         OutlinedButton(
                             onClick = {
                                 val wv = webViewRef ?: WebView(context).apply {
-                                    loadDataWithBaseURL(null, payload.htmlContent, "text/html", "UTF-8", null)
+                                    loadDataWithBaseURL(null, effectiveHtml, "text/html", "UTF-8", null)
                                 }
                                 onPrintOrSavePdf(wv)
                             },

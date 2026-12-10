@@ -275,6 +275,39 @@ fun SecuritySettingsDialog(
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
+                                        text = "Zůstat trvale přihlášen",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        text = "Nevyžadovat jméno a heslo při každém spuštění aplikace",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Switch(
+                                    checked = settings.stayLoggedIn,
+                                    onCheckedChange = { stayLoggedIn ->
+                                        onUpdateSettings(
+                                            settings.copy(
+                                                stayLoggedIn = stayLoggedIn,
+                                                autoLockOnBackground = if (stayLoggedIn) false else settings.autoLockOnBackground
+                                            )
+                                        )
+                                    },
+                                    modifier = Modifier.testTag("stay_logged_in_switch")
+                                )
+                            }
+
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
                                         text = "Automaticky zamknout na pozadí",
                                         style = MaterialTheme.typography.titleSmall,
                                         fontWeight = FontWeight.SemiBold
@@ -288,7 +321,12 @@ fun SecuritySettingsDialog(
                                 Switch(
                                     checked = settings.autoLockOnBackground,
                                     onCheckedChange = { autoLock ->
-                                        onUpdateSettings(settings.copy(autoLockOnBackground = autoLock))
+                                        onUpdateSettings(
+                                            settings.copy(
+                                                autoLockOnBackground = autoLock,
+                                                stayLoggedIn = if (autoLock) false else settings.stayLoggedIn
+                                            )
+                                        )
                                     },
                                     modifier = Modifier.testTag("auto_lock_switch")
                                 )

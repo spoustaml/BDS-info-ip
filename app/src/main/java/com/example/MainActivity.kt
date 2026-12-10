@@ -79,6 +79,7 @@ import androidx.navigation.compose.rememberNavController
 import com.example.data.firebase.AppServiceFeature
 import com.example.data.firebase.CipDocument
 import com.example.domain.HandoverProtocolExporter
+import com.example.domain.HandoverProtocolFormatter
 import com.example.security.GoogleAuthHelper
 import com.example.ui.MainUiState
 import com.example.ui.MainViewModel
@@ -186,13 +187,16 @@ class MainActivity : FragmentActivity() {
                             isSetupMode = isSetupMode,
                             initialUsername = uiState.auth.storedUsername,
                             rememberUsername = uiState.auth.securitySettings.rememberUsername,
+                            stayLoggedIn = uiState.auth.securitySettings.stayLoggedIn,
                             canUseBiometrics = canUseBiometrics,
                             errorMessage = uiState.auth.errorMessage,
                             lockoutSecondsRemaining = uiState.auth.lockoutSecondsRemaining,
                             onRememberUsernameChange = viewModel::setRememberUsername,
+                            onStayLoggedInChange = viewModel::setStayLoggedIn,
                             onSubmitSetup = viewModel::setupAccount,
                             onSubmitLogin = viewModel::login,
-                            onTriggerBiometric = { showBiometricPrompt() }
+                            onTriggerBiometric = { showBiometricPrompt() },
+                            onQuickDevLogin = viewModel::quickDevLogin
                         )
                     }
                     uiState.auth.showRegistrationModal -> {
@@ -886,17 +890,26 @@ private fun BdsAppRoot(
     // Handover HTML / Print Preview, mailto: Email Launch & PDF Share Dialog
     val handoverPreview = uiState.handoverPreview
     if (handoverPreview != null) {
+        val activeTemplate = uiState.portalDb.handoverTemplate
         HandoverPreviewDialog(
             payload = handoverPreview,
+            liveTemplate = activeTemplate,
+            liveChipsById = uiState.portalDb.cipyById,
+            liveAllCipy = uiState.portalDb.cipy,
             onLaunchEmail = {
                 viewModel.markHandoverEmailLaunched()
                 onBeforeExternalActivity()
                 HandoverProtocolExporter.launchEmailClient(
                     context = context,
                     to = handoverPreview.record.emailPrijemce,
-                    cc = handoverPreview.template.kopieEmail,
-                    subject = handoverPreview.emailSubject,
-                    body = handoverPreview.emailBodyText
+                    cc = activeTemplate.kopieEmail,
+                    subject = HandoverProtocolFormatter.buildEmailSubject(activeTemplate, handoverPreview.record),
+                    body = HandoverProtocolFormatter.buildEmailBodyText(
+                        record = handoverPreview.record,
+                        template = activeTemplate,
+                        chipsById = uiState.portalDb.cipyById,
+                        allCipy = uiState.portalDb.cipy
+                    )
                 ).onFailure {
                     scope.launch {
                         snackbarHostState.showSnackbar("V zařízení není nastavený e-mailový klient pro mailto:.")
@@ -908,8 +921,9 @@ private fun BdsAppRoot(
                 HandoverProtocolExporter.generateAndSharePdf(
                     context = context,
                     record = handoverPreview.record,
-                    template = handoverPreview.template,
-                    chipsById = uiState.portalDb.cipyById
+                    template = activeTemplate,
+                    chipsById = uiState.portalDb.cipyById,
+                    allCipy = uiState.portalDb.cipy
                 ).onFailure { err ->
                     scope.launch {
                         snackbarHostState.showSnackbar(err.localizedMessage ?: "Sdílení PDF se nezdařilo.")
