@@ -140,6 +140,47 @@ data class FirebasePortalUiState(
         get() = (dailyNfcLimit - todayNfcScanCount).coerceAtLeast(0)
 }
 
+enum class RevisionFeedbackOutcome {
+    VERIFIED,
+    READY_TO_VERIFY,
+    ALREADY_VERIFIED,
+    DEACTIVATED_WARNING,
+    UNKNOWN_CHIP,
+    NO_PERMISSION,
+    ERROR
+}
+
+enum class RevisionSyncState(val labelCs: String) {
+    SYNCED("Synchronizováno s BDS Portálem"),
+    QUEUED_OFFLINE("Uloženo lokálně – čeká na synchronizaci"),
+    NOT_SAVED("Neuloženo")
+}
+
+data class RevisionScanEntry(
+    val id: Long,
+    val kartaCislo: String,
+    val cip: CipDocument?,
+    val obyvatel: ObyvatelDocument?,
+    val outcome: RevisionFeedbackOutcome,
+    val syncState: RevisionSyncState = RevisionSyncState.NOT_SAVED,
+    val scannedAtMillis: Long,
+    val scanSource: String,
+    val note: String = "",
+    val message: String = "",
+    val previouslyVerifiedAtMillis: Long? = null,
+    val previouslyVerifiedBy: String = ""
+)
+
+data class RevisionModeUiState(
+    val isActive: Boolean = false,
+    val autoVerifyOnScan: Boolean = true,
+    val noteInput: String = "",
+    val lastResult: RevisionScanEntry? = null,
+    val sessionEntries: List<RevisionScanEntry> = emptyList(),
+    val verifiedCount: Int = 0,
+    val isProcessingScan: Boolean = false
+)
+
 data class MainUiState(
     val auth: AuthUiState = AuthUiState(),
     val firebasePortal: FirebasePortalUiState = FirebasePortalUiState(),
@@ -164,5 +205,16 @@ data class MainUiState(
     val handoverPreview: HandoverPreviewPayload? = null,
     val pendingImport: ParsedTable? = null,
     val availableUpdate: com.example.data.firebase.InfocipVerzeDocument? = null,
+    val revisionMode: RevisionModeUiState = RevisionModeUiState(),
     val isBusy: Boolean = false
-)
+) {
+    val canPerformChipRevision: Boolean
+        get() {
+            if (!firebasePortal.isSignedIn) return false
+            if (firebasePortal.isAdmin) return true
+            if (portalDb.portalUserRole?.canVerifyChipRevision == true) return true
+            val regRole = firebasePortal.myRegistration?.role?.trim()?.lowercase().orEmpty()
+            if (regRole == "admin" || regRole == "spravce" || regRole == "správce") return true
+            return firebasePortal.canUse(AppServiceFeature.DATABASE_EDIT)
+        }
+}

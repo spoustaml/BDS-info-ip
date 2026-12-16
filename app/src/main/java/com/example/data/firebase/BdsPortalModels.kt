@@ -77,6 +77,12 @@ enum class CipKategorie(val rawValue: String, val labelCs: String) {
     }
 }
 
+enum class CipRevisionStatus(val labelCs: String) {
+    PENDING_REVISION("Čeká na revizi"),
+    VERIFIED("Ověřeno"),
+    NO_REVISION("Bez revize")
+}
+
 @Keep
 @IgnoreExtraProperties
 data class CipDocument(
@@ -91,10 +97,21 @@ data class CipDocument(
     val platnostDo: String = "",
     val poznamka: String = "",
     val revizeNutna: Boolean = false,
+    val posledniRevize: Timestamp? = null,
+    val reviziProvedl: String = "",
+    val revizeZdroj: String = "",
+    val revizePoznamka: String = "",
     val updatedAt: Timestamp? = null
 ) {
     val resolvedKategorie: CipKategorie
         get() = CipKategorie.fromRaw(kategorie)
+
+    val revisionStatus: CipRevisionStatus
+        get() = when {
+            revizeNutna -> CipRevisionStatus.PENDING_REVISION
+            posledniRevize != null -> CipRevisionStatus.VERIFIED
+            else -> CipRevisionStatus.NO_REVISION
+        }
 
     fun toFullMap(): Map<String, Any?> = mapOf(
         "kartaCislo" to kartaCislo,
@@ -112,7 +129,12 @@ data class CipDocument(
     )
 
     companion object {
-        fun fromMap(docId: String, data: Map<String, Any?>): CipDocument {
+        fun fromMap(
+            docId: String,
+            data: Map<String, Any?>,
+            estimatedPosledniRevize: Timestamp? = null,
+            estimatedUpdatedAt: Timestamp? = null
+        ): CipDocument {
             val rawId = coerceFirestoreString(data["kartaCislo"]).ifEmpty { docId.trim() }
             val normalizedId = normalizeKartaCislo(rawId).ifEmpty { rawId }
             val rawBytId = coerceFirestoreString(data["bytId"]).takeIf { it.isNotEmpty() }
@@ -130,16 +152,78 @@ data class CipDocument(
                 platnostDo = coerceFirestoreString(data["platnostDo"]),
                 poznamka = coerceFirestoreString(data["poznamka"]),
                 revizeNutna = coerceFirestoreBoolean(data["revizeNutna"], default = false),
-                updatedAt = data["updatedAt"] as? Timestamp
+                posledniRevize = (data["posledniRevize"] as? Timestamp) ?: estimatedPosledniRevize,
+                reviziProvedl = coerceFirestoreString(data["reviziProvedl"]),
+                revizeZdroj = coerceFirestoreString(data["revizeZdroj"]),
+                revizePoznamka = coerceFirestoreString(data["revizePoznamka"]),
+                updatedAt = (data["updatedAt"] as? Timestamp) ?: estimatedUpdatedAt
             )
         }
 
         fun fromSnapshot(doc: DocumentSnapshot): CipDocument? {
             if (!doc.exists()) return null
             val data = doc.data ?: return null
-            return fromMap(doc.id, data)
+            val revTs = doc.getTimestamp("posledniRevize", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            val updTs = doc.getTimestamp("updatedAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            return fromMap(
+                docId = doc.id,
+                data = data,
+                estimatedPosledniRevize = revTs,
+                estimatedUpdatedAt = updTs
+            )
         }
     }
+}
+
+const val CHIP_REVISION_SOURCE_APP = "BDS INFO čip"
+const val CHIP_REVISION_AUDIT_ACTION_VERIFIED = "Revize čipu – ověřeno"
+
+/**
+ * Builds the exact Firestore `update()` payload for verifying a chip during revision.
+ * Strictly contains ONLY the 6 keys allowed by BDS Portál `firestore.rules` (`hasOnly` / `affectedKeys`).
+ */
+fun buildVerifyChipRevisionUpdates(
+    performedBy: String,
+    note: String = ""
+): Map<String, Any?> = linkedMapOf(
+    "revizeNutna" to false,
+    "posledniRevize" to FieldValue.serverTimestamp(),
+    "reviziProvedl" to performedBy.trim().ifEmpty { "Správce" }.take(200),
+    "revizeZdroj" to CHIP_REVISION_SOURCE_APP,
+    "revizePoznamka" to note.trim().take(500),
+    "updatedAt" to FieldValue.serverTimestamp()
+)
+
+/**
+ * Builds the exact Firestore `update()` payload for requesting or cancelling revision on a chip.
+ * Strictly contains ONLY `revizeNutna` and `updatedAt`.
+ */
+fun buildSetChipRevisionRequiredUpdates(revizeNutna: Boolean): Map<String, Any?> = linkedMapOf(
+    "revizeNutna" to revizeNutna,
+    "updatedAt" to FieldValue.serverTimestamp()
+)
+
+/**
+ * Builds a BDS Portál compatible audit log entry for `auditLogs`.
+ */
+fun buildChipRevisionAuditLogMap(
+    cip: CipDocument,
+    performedBy: String,
+    performedByEmail: String = "",
+    note: String = ""
+): Map<String, Any?> {
+    val unitLabel = cip.bytId?.takeIf { it.isNotBlank() } ?: "nepřiřazený"
+    val cleanUser = performedBy.trim().ifEmpty { performedByEmail.trim() }.ifEmpty { "Správce" }.take(200)
+    val cleanNote = note.trim().take(500)
+    val target = "${cip.kartaCislo} ($unitLabel) · $CHIP_REVISION_SOURCE_APP"
+    return linkedMapOf(
+        "action" to CHIP_REVISION_AUDIT_ACTION_VERIFIED,
+        "target" to target.take(250),
+        "user" to cleanUser,
+        "userEmail" to performedByEmail.trim().take(200),
+        "details" to cleanNote,
+        "timestamp" to FieldValue.serverTimestamp()
+    )
 }
 
 const val CHIP_DESIGNATION_DEACTIVATED = "deaktivován"
@@ -1083,6 +1167,94 @@ data class InfocipVerzeDocument(
     }
 }
 
+@Keep
+@IgnoreExtraProperties
+data class RevizeCipuCampaignDocument(
+    val aktivni: Boolean = false,
+    val nazev: String = "",
+    val rozsah: String = "",
+    val zahajenoDne: Timestamp? = null,
+    val zahajil: String = "",
+    val celkemKRevizi: Int = 0,
+    val poznamka: String = ""
+) {
+    val resolvedTitle: String
+        get() = nazev.ifBlank { "Revize čipů" }
+
+    val resolvedScope: String
+        get() = rozsah.ifBlank { "Všechny aktivní čipy" }
+
+    companion object {
+        fun fromMap(
+            data: Map<String, Any?>,
+            estimatedZahajenoDne: Timestamp? = null
+        ): RevizeCipuCampaignDocument {
+            return RevizeCipuCampaignDocument(
+                aktivni = coerceFirestoreBoolean(data["aktivni"], default = false),
+                nazev = coerceFirestoreString(data["nazev"]),
+                rozsah = coerceFirestoreString(data["rozsah"]),
+                zahajenoDne = (data["zahajenoDne"] as? Timestamp) ?: estimatedZahajenoDne,
+                zahajil = coerceFirestoreString(data["zahajil"]),
+                celkemKRevizi = (coerceFirestoreIntOrNull(data["celkemKRevizi"]) ?: 0).coerceAtLeast(0),
+                poznamka = coerceFirestoreString(data["poznamka"])
+            )
+        }
+
+        fun fromSnapshot(doc: DocumentSnapshot): RevizeCipuCampaignDocument? {
+            if (!doc.exists()) return null
+            val data = doc.data ?: return null
+            val ts = doc.getTimestamp("zahajenoDne", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            return fromMap(data, estimatedZahajenoDne = ts)
+        }
+    }
+}
+
+/**
+ * Optional role & fine-grained permission document read from the shared BDS Portál database (`users/{uid}`).
+ */
+@Keep
+@IgnoreExtraProperties
+data class PortalUserRoleInfo(
+    val role: String = "",
+    val canActivateChip: Boolean = false,
+    val canChangeCategory: Boolean = false
+) {
+    val isAdminOrManager: Boolean
+        get() {
+            val norm = role.trim().lowercase(Locale.ROOT)
+            return norm == "admin" || norm == "spravce" || norm == "správce"
+        }
+
+    val canVerifyChipRevision: Boolean
+        get() = isAdminOrManager || canActivateChip || canChangeCategory
+
+    companion object {
+        fun fromMap(data: Map<String, Any?>): PortalUserRoleInfo {
+            val roleStr = coerceFirestoreString(data["role"]).ifEmpty {
+                coerceFirestoreString(data["roleId"])
+            }
+            val prava = (data["prava"] as? Map<*, *>)
+                ?: (data["permissions"] as? Map<*, *>)
+                ?: emptyMap<Any?, Any?>()
+            val canActivate = coerceFirestoreBoolean(prava["aktivace_cipu"], default = false) ||
+                coerceFirestoreBoolean(data["aktivace_cipu"], default = false)
+            val canCategory = coerceFirestoreBoolean(prava["kategorie_cipu"], default = false) ||
+                coerceFirestoreBoolean(data["kategorie_cipu"], default = false)
+            return PortalUserRoleInfo(
+                role = roleStr,
+                canActivateChip = canActivate,
+                canChangeCategory = canCategory
+            )
+        }
+
+        fun fromSnapshot(doc: DocumentSnapshot): PortalUserRoleInfo? {
+            if (!doc.exists()) return null
+            val data = doc.data ?: return null
+            return fromMap(data)
+        }
+    }
+}
+
 data class PortalCollectionBatch<T>(
     val items: List<T>,
     val isFromCache: Boolean = false,
@@ -1112,7 +1284,9 @@ data class PortalDatabaseUiState(
     val obyvateleById: Map<String, ObyvatelDocument> = emptyMap(),
     val activeChipsByBytId: Map<String, List<CipDocument>> = emptyMap(),
     val handoverTemplate: PredavaciFormularTemplate = PredavaciFormularTemplate(),
-    val latestVersionInfo: InfocipVerzeDocument? = null
+    val latestVersionInfo: InfocipVerzeDocument? = null,
+    val revisionCampaign: RevizeCipuCampaignDocument? = null,
+    val portalUserRole: PortalUserRoleInfo? = null
 ) {
     val isOfflineMode: Boolean
         get() = isDeviceOffline || isFromCache
@@ -1121,6 +1295,9 @@ data class PortalDatabaseUiState(
         get() = !isOfflineMode &&
             !hasPendingWrites &&
             connectionStatus == PortalConnectionStatus.CONNECTED
+
+    val pendingRevisionChipCount: Int
+        get() = cipy.count { it.revizeNutna }
 
     companion object {
         const val BDS_PORTAL_PROJECT_ID = "bds-portal-b2278"

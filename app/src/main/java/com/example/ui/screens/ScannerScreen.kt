@@ -26,6 +26,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.FactCheck
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Contactless
 import androidx.compose.material.icons.filled.Lock
@@ -86,6 +87,7 @@ fun ScannerScreen(
     onRequireNfcRegistration: () -> Unit,
     onGoogleSignInClick: () -> Unit,
     onReconnectPortal: () -> Unit,
+    onStartRevisionMode: () -> Unit,
     onInspectScan: (ScanHistoryEntity) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -117,6 +119,113 @@ fun ScannerScreen(
         verticalArrangement = Arrangement.spacedBy(14.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
+        // Active Chip Revision Campaign Banner (`nastaveni/revize_cipu` when aktivni == true)
+        val activeCampaign = uiState.portalDb.revisionCampaign?.takeIf { it.aktivni }
+        if (activeCampaign != null) {
+            item {
+                val pendingCount = uiState.portalDb.pendingRevisionChipCount
+                val totalPlanned = activeCampaign.celkemKRevizi.coerceAtLeast(pendingCount)
+                val verifiedInCampaign = (totalPlanned - pendingCount).coerceAtLeast(0)
+                Surface(
+                    shape = MaterialTheme.shapes.large,
+                    color = EmeraldSuccessBg,
+                    border = BorderStroke(1.5.dp, EmeraldSuccess.copy(alpha = 0.65f)),
+                    modifier = Modifier
+                        .widthIn(max = 680.dp)
+                        .testTag("active_revision_campaign_banner")
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(36.dp)
+                                        .clip(CircleShape)
+                                        .background(EmeraldSuccess.copy(alpha = 0.16f)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.FactCheck,
+                                        contentDescription = null,
+                                        tint = EmeraldSuccess,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Column {
+                                    Text(
+                                        text = "PROBÍHÁ REVIZE ČIPŮ",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = EmeraldSuccess
+                                    )
+                                    Text(
+                                        text = activeCampaign.resolvedTitle,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = BdsNavy
+                                    )
+                                }
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = EmeraldSuccess
+                            ) {
+                                Text(
+                                    text = if (totalPlanned > 0) {
+                                        "$verifiedInCampaign / $totalPlanned"
+                                    } else {
+                                        "Zbývá: $pendingCount"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+
+                        Text(
+                            text = "Rozsah: ${activeCampaign.resolvedScope} • Čeká na ověření: $pendingCount",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+
+                        if (activeCampaign.poznamka.isNotBlank()) {
+                            Text(
+                                text = activeCampaign.poznamka,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Medium,
+                                color = BdsNavy
+                            )
+                        }
+
+                        BdsPrimaryButton(
+                            text = "Spustit režim revize",
+                            onClick = onStartRevisionMode,
+                            icon = Icons.AutoMirrored.Filled.FactCheck,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("start_revision_mode_banner_button")
+                        )
+                    }
+                }
+            }
+        }
+
         // Firebase Registration & Service Policy status banner
         item {
             val portal = uiState.firebasePortal
@@ -386,6 +495,21 @@ fun ScannerScreen(
                         }
                     }
                 }
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                BdsOutlinedActionButton(
+                    text = if (uiState.portalDb.pendingRevisionChipCount > 0) {
+                        "Režim revize čipů (čeká: ${uiState.portalDb.pendingRevisionChipCount})"
+                    } else {
+                        "Režim revize čipů"
+                    },
+                    onClick = onStartRevisionMode,
+                    icon = Icons.AutoMirrored.Filled.FactCheck,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("open_revision_mode_button")
+                )
             }
         }
 

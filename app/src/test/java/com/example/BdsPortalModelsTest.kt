@@ -739,5 +739,135 @@ class BdsPortalModelsTest {
         assert(html.contains("Podpis zástupce domu / správce"))
         assert(html.contains("Podpis vlastníka / uživatele bytu"))
     }
+
+    @Test
+    fun `buildVerifyChipRevisionUpdates and buildSetChipRevisionRequiredUpdates emit strictly allowed firestore rules keys`() {
+        val serverTs = com.google.firebase.firestore.FieldValue.serverTimestamp()
+
+        val verifyPayload = com.example.data.firebase.buildVerifyChipRevisionUpdates(
+            performedBy = "  Jan Správce  ",
+            note = "  Ověřeno NFC čtečkou  "
+        )
+        assertEquals(
+            setOf(
+                "revizeNutna",
+                "posledniRevize",
+                "reviziProvedl",
+                "revizeZdroj",
+                "revizePoznamka",
+                "updatedAt"
+            ),
+            verifyPayload.keys
+        )
+        assertEquals(false, verifyPayload["revizeNutna"])
+        assertEquals(serverTs, verifyPayload["posledniRevize"])
+        assertEquals("Jan Správce", verifyPayload["reviziProvedl"])
+        assertEquals("BDS INFO čip", verifyPayload["revizeZdroj"])
+        assertEquals("Ověřeno NFC čtečkou", verifyPayload["revizePoznamka"])
+        assertEquals(serverTs, verifyPayload["updatedAt"])
+        assertEquals(false, verifyPayload.containsKey("kartaCislo"))
+
+        // Blank performer falls back to "Správce" and oversized strings are clamped
+        val clampedPayload = com.example.data.firebase.buildVerifyChipRevisionUpdates(
+            performedBy = "   ",
+            note = "a".repeat(700)
+        )
+        assertEquals("Správce", clampedPayload["reviziProvedl"])
+        assertEquals(500, (clampedPayload["revizePoznamka"] as String).length)
+
+        val requestPayload = com.example.data.firebase.buildSetChipRevisionRequiredUpdates(true)
+        assertEquals(setOf("revizeNutna", "updatedAt"), requestPayload.keys)
+        assertEquals(true, requestPayload["revizeNutna"])
+        assertEquals(serverTs, requestPayload["updatedAt"])
+
+        val cancelPayload = com.example.data.firebase.buildSetChipRevisionRequiredUpdates(false)
+        assertEquals(setOf("revizeNutna", "updatedAt"), cancelPayload.keys)
+        assertEquals(false, cancelPayload["revizeNutna"])
+    }
+
+    @Test
+    fun `CipDocument parses revision fields and computes CipRevisionStatus accurately`() {
+        val revTs = com.google.firebase.Timestamp(1767312000L, 0)
+        val verifiedCip = CipDocument.fromMap(
+            docId = "24853086",
+            data = mapOf(
+                "kartaCislo" to "24853086",
+                "aktivni" to true,
+                "revizeNutna" to false,
+                "posledniRevize" to revTs,
+                "reviziProvedl" to "admin@bds.cz",
+                "revizeZdroj" to "BDS INFO čip",
+                "revizePoznamka" to "Ověřeno u vchodu"
+            )
+        )
+        assertEquals(com.example.data.firebase.CipRevisionStatus.VERIFIED, verifiedCip.revisionStatus)
+        assertEquals(revTs, verifiedCip.posledniRevize)
+        assertEquals("admin@bds.cz", verifiedCip.reviziProvedl)
+        assertEquals("BDS INFO čip", verifiedCip.revizeZdroj)
+        assertEquals("Ověřeno u vchodu", verifiedCip.revizePoznamka)
+
+        val pendingCip = verifiedCip.copy(revizeNutna = true)
+        assertEquals(com.example.data.firebase.CipRevisionStatus.PENDING_REVISION, pendingCip.revisionStatus)
+        assertEquals("Čeká na revizi", pendingCip.revisionStatus.labelCs)
+
+        val noRevisionCip = CipDocument(kartaCislo = "24853086", revizeNutna = false, posledniRevize = null)
+        assertEquals(com.example.data.firebase.CipRevisionStatus.NO_REVISION, noRevisionCip.revisionStatus)
+        assertEquals("Bez revize", noRevisionCip.revisionStatus.labelCs)
+    }
+
+    @Test
+    fun `RevizeCipuCampaignDocument, PortalUserRoleInfo, and audit log builder parse BDS Portal schema`() {
+        val startedTs = com.google.firebase.Timestamp(1767225600L, 0)
+        val campaign = com.example.data.firebase.RevizeCipuCampaignDocument.fromMap(
+            mapOf(
+                "aktivni" to true,
+                "nazev" to "Revize čipů 2026",
+                "rozsah" to "Aktivní čipy · Č.p. 857",
+                "zahajenoDne" to startedTs,
+                "zahajil" to "Ing. Novák",
+                "celkemKRevizi" to 120L,
+                "poznamka" to "Kontrolujte fyzické číslo čipu."
+            )
+        )
+        assertEquals(true, campaign.aktivni)
+        assertEquals("Revize čipů 2026", campaign.resolvedTitle)
+        assertEquals("Aktivní čipy · Č.p. 857", campaign.resolvedScope)
+        assertEquals(120, campaign.celkemKRevizi)
+        assertEquals("Kontrolujte fyzické číslo čipu.", campaign.poznamka)
+
+        val adminRole = com.example.data.firebase.PortalUserRoleInfo.fromMap(mapOf("role" to "admin"))
+        assertEquals(true, adminRole.isAdminOrManager)
+        assertEquals(true, adminRole.canVerifyChipRevision)
+
+        val managerRole = com.example.data.firebase.PortalUserRoleInfo.fromMap(mapOf("role" to "spravce"))
+        assertEquals(true, managerRole.canVerifyChipRevision)
+
+        val granularRole = com.example.data.firebase.PortalUserRoleInfo.fromMap(
+            mapOf(
+                "role" to "uzivatel",
+                "prava" to mapOf("aktivace_cipu" to true)
+            )
+        )
+        assertEquals(false, granularRole.isAdminOrManager)
+        assertEquals(true, granularRole.canVerifyChipRevision)
+
+        val viewerRole = com.example.data.firebase.PortalUserRoleInfo.fromMap(mapOf("role" to "ctenar"))
+        assertEquals(false, viewerRole.canVerifyChipRevision)
+
+        val cip = CipDocument(kartaCislo = "24853086", bytId = "857-BYT-21", aktivni = true)
+        val audit = com.example.data.firebase.buildChipRevisionAuditLogMap(
+            cip = cip,
+            performedBy = "Správce",
+            performedByEmail = "spravce@bds.cz",
+            note = "Ověřeno NFC"
+        )
+        assertEquals("Revize čipu – ověřeno", audit["action"])
+        assertEquals("24853086 (857-BYT-21) · BDS INFO čip", audit["target"])
+        assertEquals("Správce", audit["user"])
+        assertEquals("spravce@bds.cz", audit["userEmail"])
+        assertEquals("Ověřeno NFC", audit["details"])
+        assertEquals(com.google.firebase.firestore.FieldValue.serverTimestamp(), audit["timestamp"])
+    }
 }
+
 

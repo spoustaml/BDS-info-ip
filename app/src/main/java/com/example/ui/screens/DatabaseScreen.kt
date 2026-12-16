@@ -807,7 +807,8 @@ private fun CipDatabaseRow(
                 }
             }
 
-            if (hasPendingWrites || cip.revizeNutna || cip.poznamka.isNotBlank()) {
+            val revStatus = cip.revisionStatus
+            if (hasPendingWrites || revStatus != com.example.data.firebase.CipRevisionStatus.NO_REVISION || cip.poznamka.isNotBlank()) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -828,19 +829,36 @@ private fun CipDatabaseRow(
                             )
                         }
                     }
-                    if (cip.revizeNutna) {
-                        Surface(
-                            shape = RoundedCornerShape(6.dp),
-                            color = AmberWarningBg
-                        ) {
-                            Text(
-                                text = "Nutná revize",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = AmberWarning,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                            )
+                    when (revStatus) {
+                        com.example.data.firebase.CipRevisionStatus.PENDING_REVISION -> {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = AmberWarningBg
+                            ) {
+                                Text(
+                                    text = "Čeká na revizi",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = AmberWarning,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
                         }
+                        com.example.data.firebase.CipRevisionStatus.VERIFIED -> {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = EmeraldSuccessBg
+                            ) {
+                                Text(
+                                    text = "Ověřeno",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = EmeraldSuccess,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                        com.example.data.firebase.CipRevisionStatus.NO_REVISION -> Unit
                     }
                     if (cip.poznamka.isNotBlank()) {
                         Text(

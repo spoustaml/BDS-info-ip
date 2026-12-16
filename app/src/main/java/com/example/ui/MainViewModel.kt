@@ -17,6 +17,7 @@ import com.example.data.excel.ParsedTable
 import com.example.data.excel.SpreadsheetCodec
 import com.example.data.firebase.AppServiceFeature
 import com.example.data.firebase.BdsPortalRepository
+import com.example.data.firebase.CHIP_REVISION_SOURCE_APP
 import com.example.data.firebase.CipDocument
 import com.example.data.firebase.CipKategorie
 import com.example.data.firebase.FirebaseRegistrationRepository
@@ -29,8 +30,10 @@ import com.example.data.firebase.ObyvatelDocument
 import com.example.data.firebase.PortalCollectionBatch
 import com.example.data.firebase.PortalConnectionStatus
 import com.example.data.firebase.PortalDatabaseUiState
+import com.example.data.firebase.PortalUserRoleInfo
 import com.example.data.firebase.PredavaciFormularTemplate
 import com.example.data.firebase.PredavaciProtokolRecord
+import com.example.data.firebase.RevizeCipuCampaignDocument
 import com.example.data.firebase.ServiceAccessResolver
 import com.example.data.firebase.ServicePermissions
 import com.example.data.firebase.UserAccountStatus
@@ -48,6 +51,8 @@ import com.example.domain.HandoverProtocolFormatter
 import com.example.domain.NfcCalculationResult
 import com.example.domain.NfcScanDeduplicator
 import com.example.domain.NfcUidCalculator
+import com.example.domain.RevisionFeedbackHelper
+import com.example.domain.RevisionToneType
 import com.example.security.AuthManager
 import com.example.security.SecuritySettings
 import com.example.security.authStateFlow
@@ -93,6 +98,7 @@ class MainViewModel(
     private val repository = ChipRepository(database.chipDao(), database.scanHistoryDao())
     private val authManager = AuthManager(application)
     private val networkMonitor = NetworkConnectivityMonitor(application)
+    private val revisionFeedbackHelper = RevisionFeedbackHelper(application)
     private val isDeviceOnlineFlow: StateFlow<Boolean> = networkMonitor.isOnline
     private val queuedWritePendingFlow = MutableStateFlow(false)
     private var pendingWritesMonitorJob: Job? = null
@@ -135,6 +141,7 @@ class MainViewModel(
     private val handoverDraftFlow = MutableStateFlow<HandoverProtocolDraft?>(null)
     private val handoverPreviewFlow = MutableStateFlow<HandoverPreviewPayload?>(null)
     private val pendingImportFlow = MutableStateFlow<ParsedTable?>(null)
+    private val revisionModeFlow = MutableStateFlow(RevisionModeUiState())
     private val isBusyFlow = MutableStateFlow(false)
     private val portalReconnectNonce = MutableStateFlow(0)
     private val nfcScanDeduplicator = NfcScanDeduplicator()
@@ -421,6 +428,43 @@ class MainViewModel(
                 initialValue = false
             )
 
+    private val portalRevisionCampaignStream: StateFlow<RevizeCipuCampaignDocument?> =
+        combine(firebaseUserFlow, portalReconnectNonce) { user, nonce -> user to nonce }
+            .flatMapLatest { (user, _) ->
+                if (user == null || user.uid.isBlank()) {
+                    flowOf(null)
+                } else {
+                    portalRepository.observeRevizeCipuCampaign()
+                        .catch { error ->
+                            val fsErr = unwrapFirestoreException(error)
+                            if (fsErr == null && error is CancellationException) throw error
+                            Log.w(TAG, "Chyba odběru aktivní revize (nastaveni/revize_cipu)", fsErr ?: error)
+                            emit(null)
+                        }
+                }
+            }
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.Eagerly,
+                initialValue = null
+            )
+
+    private val portalUserRoleStream: StateFlow<PortalUserRoleInfo?> =
+        combine(firebaseUserFlow, portalReconnectNonce) { user, nonce -> user to nonce }
+            .flatMapLatest { (user, _) ->
+                val uid = user?.uid
+                if (uid.isNullOrBlank()) {
+                    flowOf(null)
+                } else {
+                    portalRepository.observePortalUserRole(uid)
+                }
+            }
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.Eagerly,
+                initialValue = null
+            )
+
     private val latestRemoteVersionFlow: Flow<InfocipVerzeDocument?> = combine(
         portalVersionStream,
         remoteVersionFlow
@@ -432,20 +476,32 @@ class MainViewModel(
         val isOnline: Boolean,
         val protokolyPending: Boolean,
         val queuedPending: Boolean,
-        val latestVersionInfo: InfocipVerzeDocument?
+        val latestVersionInfo: InfocipVerzeDocument?,
+        val revisionCampaign: RevizeCipuCampaignDocument?,
+        val portalUserRole: PortalUserRoleInfo?
     )
 
     private val portalSyncMetadataFlow = combine(
         isDeviceOnlineFlow,
         portalProtokolyPendingStream,
         queuedWritePendingFlow,
-        latestRemoteVersionFlow
-    ) { isOnline, protokolyPending, queuedPending, latestVersion ->
+        latestRemoteVersionFlow,
+        portalRevisionCampaignStream,
+        portalUserRoleStream
+    ) { values ->
+        val isOnline = values[0] as Boolean
+        val protokolyPending = values[1] as Boolean
+        val queuedPending = values[2] as Boolean
+        val latestVersion = values[3] as InfocipVerzeDocument?
+        val revisionCampaign = values[4] as RevizeCipuCampaignDocument?
+        val portalUserRole = values[5] as PortalUserRoleInfo?
         PortalSyncMetadata(
             isOnline = isOnline,
             protokolyPending = protokolyPending,
             queuedPending = queuedPending,
-            latestVersionInfo = latestVersion
+            latestVersionInfo = latestVersion,
+            revisionCampaign = revisionCampaign,
+            portalUserRole = portalUserRole
         )
     }
 
@@ -500,7 +556,9 @@ class MainViewModel(
                 .filter { it.aktivni && !it.bytId.isNullOrBlank() }
                 .groupBy { it.bytId!! },
             handoverTemplate = handoverTemplate,
-            latestVersionInfo = syncMeta.latestVersionInfo
+            latestVersionInfo = syncMeta.latestVersionInfo,
+            revisionCampaign = syncMeta.revisionCampaign,
+            portalUserRole = syncMeta.portalUserRole
         )
     }.stateIn(
         scope = viewModelScope,
@@ -734,6 +792,7 @@ class MainViewModel(
         handoverDialogsFlow,
         pendingImportFlow,
         availableUpdateFlow,
+        revisionModeFlow,
         isBusyFlow
     ) { values ->
         val nfcStatus = values[0] as NfcHardwareStatus
@@ -743,7 +802,8 @@ class MainViewModel(
         val handoverPair = values[3] as Pair<HandoverProtocolDraft?, HandoverPreviewPayload?>
         val pendingImport = values[4] as ParsedTable?
         val availableUpdate = values[5] as InfocipVerzeDocument?
-        val isBusy = values[6] as Boolean
+        val revisionMode = values[6] as RevisionModeUiState
+        val isBusy = values[7] as Boolean
         DialogSnapshot(
             nfcStatus = nfcStatus,
             scanPopup = scanPopup,
@@ -752,6 +812,7 @@ class MainViewModel(
             handoverPreview = handoverPair.second,
             pendingImport = pendingImport,
             availableUpdate = availableUpdate,
+            revisionMode = revisionMode,
             isBusy = isBusy
         )
     }
@@ -820,6 +881,30 @@ class MainViewModel(
             HistoryFilter.UNMATCHED -> historyTriple.first.filter { !it.isMatched }
         }
 
+        fun resolveLiveRevisionEntry(entry: RevisionScanEntry): RevisionScanEntry {
+            val liveCip = portalDb.cipyById[entry.kartaCislo] ?: entry.cip
+            val liveResident = liveCip?.bytId?.let { portalDb.obyvateleById[it] } ?: entry.obyvatel
+            val resolvedSync = if (entry.syncState == RevisionSyncState.QUEUED_OFFLINE &&
+                !portalDb.isDeviceOffline &&
+                !portalDb.pendingChipIds.contains(entry.kartaCislo) &&
+                !portalDb.hasPendingWrites
+            ) {
+                RevisionSyncState.SYNCED
+            } else {
+                entry.syncState
+            }
+            return entry.copy(
+                cip = liveCip,
+                obyvatel = liveResident,
+                syncState = resolvedSync
+            )
+        }
+
+        val resolvedRevisionMode = dialogs.revisionMode.copy(
+            lastResult = dialogs.revisionMode.lastResult?.let(::resolveLiveRevisionEntry),
+            sessionEntries = dialogs.revisionMode.sessionEntries.map(::resolveLiveRevisionEntry)
+        )
+
         MainUiState(
             auth = auth,
             firebasePortal = firebasePortal,
@@ -844,6 +929,7 @@ class MainViewModel(
             handoverPreview = dialogs.handoverPreview,
             pendingImport = dialogs.pendingImport,
             availableUpdate = dialogs.availableUpdate,
+            revisionMode = resolvedRevisionMode,
             isBusy = dialogs.isBusy
         )
     }.stateIn(
@@ -1456,11 +1542,19 @@ class MainViewModel(
             val calcResult = NfcUidCalculator.calculateFromBytes(uidBytes)
             calcResult.onSuccess { calc ->
                 val cleanId = normalizeKartaCislo(calc.calculatedId).ifEmpty { calc.calculatedId }
-                processLookupAndShowPopup(
-                    calculation = calc,
-                    queriedId = cleanId,
-                    source = ScanHistoryEntity.SOURCE_NFC
-                )
+                if (revisionModeFlow.value.isActive && activeScanMetaFlow.value == null) {
+                    processRevisionScan(
+                        calculation = calc,
+                        queriedId = cleanId,
+                        source = ScanHistoryEntity.SOURCE_NFC
+                    )
+                } else {
+                    processLookupAndShowPopup(
+                        calculation = calc,
+                        queriedId = cleanId,
+                        source = ScanHistoryEntity.SOURCE_NFC
+                    )
+                }
             }.onFailure { err ->
                 _events.emit(err.message ?: "Nepodařilo se přečíst UID čipu.")
             }
@@ -1601,6 +1695,495 @@ class MainViewModel(
             timestamp = now,
             lookupError = lookupErr
         )
+    }
+
+    // --- REŽIM REVIZE ČIPŮ & JEDNOTLIVÉ OVĚŘENÍ ČIPU ---
+
+    fun openRevisionMode() {
+        revisionModeFlow.value = revisionModeFlow.value.copy(isActive = true)
+    }
+
+    fun closeRevisionMode() {
+        revisionModeFlow.value = revisionModeFlow.value.copy(
+            isActive = false,
+            isProcessingScan = false
+        )
+    }
+
+    fun setRevisionAutoVerify(enabled: Boolean) {
+        revisionModeFlow.value = revisionModeFlow.value.copy(autoVerifyOnScan = enabled)
+    }
+
+    fun updateRevisionNote(note: String) {
+        revisionModeFlow.value = revisionModeFlow.value.copy(noteInput = note.take(500))
+    }
+
+    fun clearRevisionSession() {
+        revisionModeFlow.value = revisionModeFlow.value.copy(
+            lastResult = null,
+            sessionEntries = emptyList(),
+            verifiedCount = 0
+        )
+    }
+
+    fun onRevisionManualLookup(rawInput: String) {
+        val trimmed = rawInput.trim()
+        if (trimmed.isEmpty()) return
+        viewModelScope.launch {
+            val isHexUid = trimmed.contains(":") ||
+                trimmed.any { it in 'a'..'f' || it in 'A'..'F' }
+            if (isHexUid) {
+                val hexBytes = NfcUidCalculator.parseHexUid(trimmed)
+                if (hexBytes != null) {
+                    NfcUidCalculator.calculateFromBytes(hexBytes)
+                        .onSuccess { calc ->
+                            val cleanId = normalizeKartaCislo(calc.calculatedId).ifEmpty { calc.calculatedId }
+                            processRevisionScan(
+                                calculation = calc,
+                                queriedId = cleanId,
+                                source = ScanHistoryEntity.SOURCE_MANUAL
+                            )
+                        }
+                        .onFailure { err ->
+                            _events.emit(err.message ?: "Neplatné UID čipu.")
+                        }
+                } else {
+                    _events.emit("Neplatný formát hex UID.")
+                }
+            } else {
+                val cleanDigits = normalizeKartaCislo(trimmed)
+                if (cleanDigits.isEmpty()) {
+                    _events.emit("Zadejte číselné ID čipu (kartaCislo).")
+                    return@launch
+                }
+                processRevisionScan(
+                    calculation = null,
+                    queriedId = cleanDigits,
+                    source = ScanHistoryEntity.SOURCE_MANUAL
+                )
+            }
+        }
+    }
+
+    fun confirmVerifyRevisionEntry(
+        cip: CipDocument,
+        obyvatel: ObyvatelDocument?,
+        note: String = revisionModeFlow.value.noteInput,
+        scanSource: String = ScanHistoryEntity.SOURCE_NFC
+    ) {
+        if (!ensurePortalSignedInForWrite()) return
+        if (!uiState.value.canPerformChipRevision) {
+            viewModelScope.launch {
+                _events.emit("K ověření čipu v revizi je vyžadována role správce nebo administrátora.")
+            }
+            return
+        }
+        viewModelScope.launch {
+            revisionModeFlow.value = revisionModeFlow.value.copy(isProcessingScan = true)
+            try {
+                performRevisionVerificationWrite(
+                    cip = cip,
+                    obyvatel = obyvatel,
+                    note = note,
+                    scanSource = scanSource,
+                    updateRevisionSession = true
+                )
+            } finally {
+                revisionModeFlow.value = revisionModeFlow.value.copy(isProcessingScan = false)
+            }
+        }
+    }
+
+    fun verifyChipFromDetail(cip: CipDocument, note: String = "") {
+        if (!ensurePortalSignedInForWrite()) return
+        if (!uiState.value.canPerformChipRevision) {
+            viewModelScope.launch {
+                _events.emit("K ověření čipu v revizi je vyžadována role správce nebo administrátora.")
+            }
+            return
+        }
+        val resident = cip.bytId?.let { uiState.value.portalDb.obyvateleById[it] }
+        viewModelScope.launch {
+            performRevisionVerificationWrite(
+                cip = cip,
+                obyvatel = resident,
+                note = note,
+                scanSource = ScanHistoryEntity.SOURCE_MANUAL,
+                updateRevisionSession = revisionModeFlow.value.isActive
+            )
+        }
+    }
+
+    fun setChipRevisionRequiredFromDetail(cip: CipDocument, revizeNutna: Boolean) {
+        if (!ensurePortalSignedInForWrite()) return
+        if (!uiState.value.canPerformChipRevision) {
+            viewModelScope.launch {
+                _events.emit("Ke změně požadavku na revizi je vyžadována role správce nebo administrátora.")
+            }
+            return
+        }
+        viewModelScope.launch {
+            val isOnline = networkMonitor.refresh()
+            val result = portalRepository.setChipRevisionRequired(
+                kartaCislo = cip.kartaCislo,
+                revizeNutna = revizeNutna,
+                isOnline = isOnline
+            )
+            result.onSuccess { outcome ->
+                val verb = if (revizeNutna) {
+                    "Požadavek na revizi byl nastaven pro čip ${cip.kartaCislo}"
+                } else {
+                    "Požadavek na revizi byl zrušen pro čip ${cip.kartaCislo}"
+                }
+                if (outcome.isQueuedOffline) {
+                    markWriteQueuedOffline()
+                    _events.emit("$verb – uloženo lokálně (čeká na synchronizaci).")
+                } else {
+                    _events.emit("$verb (synchronizováno s BDS Portálem).")
+                }
+            }.onFailure { err ->
+                _events.emit(
+                    formatRevisionErrorMessage(
+                        err,
+                        "Nepodařilo se uložit stav požadavku na revizi."
+                    )
+                )
+            }
+        }
+    }
+
+    private suspend fun processRevisionScan(
+        calculation: NfcCalculationResult?,
+        queriedId: String,
+        source: String
+    ) {
+        val now = System.currentTimeMillis()
+        revisionModeFlow.value = revisionModeFlow.value.copy(isProcessingScan = true)
+        try {
+            val isFirebaseSignedIn = firebaseUserFlow.value != null
+            val portalDbSnapshot = uiState.value.portalDb
+            val matchedCip: CipDocument?
+            val matchedObyvatel: ObyvatelDocument?
+            val lookupErr: String?
+
+            if (isFirebaseSignedIn) {
+                val isOnline = networkMonitor.refresh()
+                val preloadedCip = portalDbSnapshot.cipyById[queriedId]
+                if (preloadedCip != null &&
+                    (!isOnline || portalDbSnapshot.connectionStatus == PortalConnectionStatus.CONNECTED)
+                ) {
+                    matchedCip = preloadedCip
+                    lookupErr = null
+                    matchedObyvatel = preloadedCip.bytId?.let { portalDbSnapshot.obyvateleById[it] }
+                } else {
+                    val lookupResult = portalRepository.getCip(queriedId, isOnline = isOnline)
+                    matchedCip = lookupResult.getOrNull() ?: preloadedCip
+                    lookupErr = lookupResult.exceptionOrNull()?.localizedMessage
+                    matchedObyvatel = matchedCip?.bytId?.let { bytId ->
+                        portalDbSnapshot.obyvateleById[bytId]
+                            ?: portalRepository.getObyvatel(bytId, isOnline = isOnline).getOrNull()
+                    }
+                }
+            } else {
+                matchedCip = portalDbSnapshot.cipyById[queriedId]
+                matchedObyvatel = matchedCip?.bytId?.let { portalDbSnapshot.obyvateleById[it] }
+                lookupErr = if (matchedCip == null) {
+                    "Pro revizi čipů se přihlaste Google účtem."
+                } else {
+                    null
+                }
+            }
+
+            // Record scan in local history so field activity is always auditable
+            val displayTitle = when {
+                matchedCip == null -> null
+                matchedObyvatel != null -> "${matchedObyvatel.cpAndProstorLabel} (${matchedObyvatel.uzivatel})"
+                matchedCip.puvodniOznaceni.isNotBlank() -> matchedCip.puvodniOznaceni
+                else -> "Čip ${matchedCip.kartaCislo}"
+            }
+            val summaryFields = buildList {
+                if (matchedCip != null) {
+                    add(ChipField("Stav", if (matchedCip.aktivni) "AKTIVNÍ" else "DEAKTIVOVÁN"))
+                    add(ChipField("Režim", "Revize čipů"))
+                    add(ChipField("Vchod (č.p.)", matchedCip.cp))
+                    if (matchedObyvatel != null) {
+                        add(ChipField("Prostor", matchedObyvatel.prostor))
+                        add(ChipField("Uživatel", matchedObyvatel.uzivatel))
+                    }
+                }
+            }
+            withContext(Dispatchers.IO) {
+                repository.logScan(
+                    ScanHistoryEntity(
+                        timestamp = now,
+                        rawUidHex = calculation?.rawHexColon ?: "Ruční zadání (revize)",
+                        reversedUidHex = calculation?.reversedHexSpaced ?: "—",
+                        facilityCode = calculation?.facilityCode ?: 0,
+                        cardNumber = calculation?.cardNumberPadded ?: "—",
+                        calculatedId = queriedId,
+                        isMatched = matchedCip != null,
+                        matchedDisplayName = displayTitle,
+                        matchedFieldsJson = ChipEntity.encodeFieldsJson(summaryFields),
+                        scanSource = source
+                    )
+                )
+            }
+            if (source == ScanHistoryEntity.SOURCE_NFC) {
+                prefsTodayNfcCountFlow.value = authManager.incrementTodayNfcScanCount(currentDateKey())
+            }
+
+            // Branch by chip state
+            if (matchedCip == null) {
+                revisionFeedbackHelper.playFeedback(RevisionToneType.ERROR_UNKNOWN)
+                recordRevisionSessionEntry(
+                    RevisionScanEntry(
+                        id = System.nanoTime(),
+                        kartaCislo = queriedId,
+                        cip = null,
+                        obyvatel = null,
+                        outcome = RevisionFeedbackOutcome.UNKNOWN_CHIP,
+                        syncState = RevisionSyncState.NOT_SAVED,
+                        scannedAtMillis = now,
+                        scanSource = source,
+                        message = lookupErr ?: "Čip s kódem $queriedId nebyl nalezen v kolekci cipy."
+                    )
+                )
+                return
+            }
+
+            if (!matchedCip.aktivni) {
+                revisionFeedbackHelper.playFeedback(RevisionToneType.WARNING_DEACTIVATED)
+                recordRevisionSessionEntry(
+                    RevisionScanEntry(
+                        id = System.nanoTime(),
+                        kartaCislo = matchedCip.kartaCislo,
+                        cip = matchedCip,
+                        obyvatel = matchedObyvatel,
+                        outcome = RevisionFeedbackOutcome.DEACTIVATED_WARNING,
+                        syncState = RevisionSyncState.NOT_SAVED,
+                        scannedAtMillis = now,
+                        scanSource = source,
+                        message = "Čip je v evidenci označen jako deaktivovaný. Nebyl automaticky ověřen."
+                    )
+                )
+                return
+            }
+
+            if (!matchedCip.revizeNutna && matchedCip.posledniRevize != null) {
+                revisionFeedbackHelper.playFeedback(RevisionToneType.INFO_ALREADY_VERIFIED)
+                recordRevisionSessionEntry(
+                    RevisionScanEntry(
+                        id = System.nanoTime(),
+                        kartaCislo = matchedCip.kartaCislo,
+                        cip = matchedCip,
+                        obyvatel = matchedObyvatel,
+                        outcome = RevisionFeedbackOutcome.ALREADY_VERIFIED,
+                        syncState = RevisionSyncState.NOT_SAVED,
+                        scannedAtMillis = now,
+                        scanSource = source,
+                        previouslyVerifiedAtMillis = matchedCip.posledniRevize.toDate().time,
+                        previouslyVerifiedBy = matchedCip.reviziProvedl.ifBlank { "Správce" },
+                        message = "Čip už byl dříve ověřen. Můžete jedním klepnutím aktualizovat datum revize na dnešní."
+                    )
+                )
+                return
+            }
+
+            if (!uiState.value.canPerformChipRevision) {
+                revisionFeedbackHelper.playFeedback(RevisionToneType.ERROR_UNKNOWN)
+                recordRevisionSessionEntry(
+                    RevisionScanEntry(
+                        id = System.nanoTime(),
+                        kartaCislo = matchedCip.kartaCislo,
+                        cip = matchedCip,
+                        obyvatel = matchedObyvatel,
+                        outcome = RevisionFeedbackOutcome.NO_PERMISSION,
+                        syncState = RevisionSyncState.NOT_SAVED,
+                        scannedAtMillis = now,
+                        scanSource = source,
+                        message = "Nemáte oprávnění zapisovat revizi čipů (vyžadována role admin nebo správce)."
+                    )
+                )
+                return
+            }
+
+            val currentRevState = revisionModeFlow.value
+            if (currentRevState.autoVerifyOnScan) {
+                performRevisionVerificationWrite(
+                    cip = matchedCip,
+                    obyvatel = matchedObyvatel,
+                    note = currentRevState.noteInput,
+                    scanSource = source,
+                    updateRevisionSession = true
+                )
+            } else {
+                revisionFeedbackHelper.playFeedback(RevisionToneType.INFO_ALREADY_VERIFIED)
+                recordRevisionSessionEntry(
+                    RevisionScanEntry(
+                        id = System.nanoTime(),
+                        kartaCislo = matchedCip.kartaCislo,
+                        cip = matchedCip,
+                        obyvatel = matchedObyvatel,
+                        outcome = RevisionFeedbackOutcome.READY_TO_VERIFY,
+                        syncState = RevisionSyncState.NOT_SAVED,
+                        scannedAtMillis = now,
+                        scanSource = source,
+                        message = if (matchedCip.revizeNutna) {
+                            "Čip čeká na fyzické ověření v revizi. Potvrďte klepnutím."
+                        } else {
+                            "Aktivní čip připraven k ověření v revizi."
+                        }
+                    )
+                )
+            }
+        } finally {
+            revisionModeFlow.value = revisionModeFlow.value.copy(isProcessingScan = false)
+        }
+    }
+
+    private suspend fun performRevisionVerificationWrite(
+        cip: CipDocument,
+        obyvatel: ObyvatelDocument?,
+        note: String,
+        scanSource: String,
+        updateRevisionSession: Boolean
+    ) {
+        val now = System.currentTimeMillis()
+        val performedBy = resolveCurrentReviewerLabel()
+        val performedByEmail = firebaseUserFlow.value?.email.orEmpty()
+        val cleanNote = note.trim().take(500)
+        val isOnline = networkMonitor.refresh()
+
+        val result = portalRepository.verifyChipRevision(
+            kartaCislo = cip.kartaCislo,
+            performedBy = performedBy,
+            note = cleanNote,
+            isOnline = isOnline
+        )
+
+        result.onSuccess { writeOutcome ->
+            val isQueued = writeOutcome.isQueuedOffline || !isOnline
+            if (writeOutcome.isQueuedOffline) {
+                markWriteQueuedOffline()
+            }
+            val syncState = if (isQueued) {
+                RevisionSyncState.QUEUED_OFFLINE
+            } else {
+                RevisionSyncState.SYNCED
+            }
+            val updatedCipPreview = cip.copy(
+                revizeNutna = false,
+                posledniRevize = Timestamp.now(),
+                reviziProvedl = performedBy,
+                revizeZdroj = CHIP_REVISION_SOURCE_APP,
+                revizePoznamka = cleanNote
+            )
+
+            // Best-effort audit log entry (non-blocking, never breaks verification)
+            viewModelScope.launch {
+                portalRepository.addRevisionAuditLog(
+                    cip = updatedCipPreview,
+                    performedBy = performedBy,
+                    performedByEmail = performedByEmail,
+                    note = cleanNote,
+                    isOnline = isOnline
+                )
+            }
+
+            if (updateRevisionSession) {
+                revisionFeedbackHelper.playFeedback(RevisionToneType.SUCCESS_VERIFIED)
+                recordRevisionSessionEntry(
+                    RevisionScanEntry(
+                        id = System.nanoTime(),
+                        kartaCislo = cip.kartaCislo,
+                        cip = updatedCipPreview,
+                        obyvatel = obyvatel,
+                        outcome = RevisionFeedbackOutcome.VERIFIED,
+                        syncState = syncState,
+                        scannedAtMillis = now,
+                        scanSource = scanSource,
+                        note = cleanNote,
+                        message = syncState.labelCs
+                    ),
+                    replaceMatchingTopEntry = true
+                )
+            } else {
+                revisionFeedbackHelper.playFeedback(RevisionToneType.SUCCESS_VERIFIED)
+                val suffix = if (isQueued) {
+                    "Uloženo lokálně – čeká na synchronizaci."
+                } else {
+                    "Synchronizováno s BDS Portálem."
+                }
+                _events.emit("Čip ${cip.kartaCislo} byl ověřen v revizi. $suffix")
+            }
+        }.onFailure { err ->
+            val errMessage = formatRevisionErrorMessage(
+                err,
+                "Nepodařilo se uložit ověření čipu do Firestore."
+            )
+            revisionFeedbackHelper.playFeedback(RevisionToneType.ERROR_UNKNOWN)
+            if (updateRevisionSession) {
+                recordRevisionSessionEntry(
+                    RevisionScanEntry(
+                        id = System.nanoTime(),
+                        kartaCislo = cip.kartaCislo,
+                        cip = cip,
+                        obyvatel = obyvatel,
+                        outcome = RevisionFeedbackOutcome.ERROR,
+                        syncState = RevisionSyncState.NOT_SAVED,
+                        scannedAtMillis = now,
+                        scanSource = scanSource,
+                        message = errMessage
+                    )
+                )
+            }
+            _events.emit(errMessage)
+        }
+    }
+
+    private fun recordRevisionSessionEntry(
+        entry: RevisionScanEntry,
+        replaceMatchingTopEntry: Boolean = false
+    ) {
+        val current = revisionModeFlow.value
+        val existingList = current.sessionEntries
+        val updatedList = if (replaceMatchingTopEntry &&
+            existingList.firstOrNull()?.kartaCislo == entry.kartaCislo &&
+            existingList.firstOrNull()?.outcome != RevisionFeedbackOutcome.VERIFIED
+        ) {
+            listOf(entry) + existingList.drop(1)
+        } else {
+            listOf(entry) + existingList
+        }.take(100)
+        val verifiedTotal = updatedList
+            .filter { it.outcome == RevisionFeedbackOutcome.VERIFIED }
+            .map { it.kartaCislo }
+            .distinct()
+            .size
+        revisionModeFlow.value = current.copy(
+            lastResult = entry,
+            sessionEntries = updatedList,
+            verifiedCount = verifiedTotal
+        )
+    }
+
+    private fun resolveCurrentReviewerLabel(): String {
+        val user = firebaseUserFlow.value
+        val regName = uiState.value.firebasePortal.myRegistration?.fullName?.trim().orEmpty()
+        return user?.displayName?.trim()?.takeIf { it.isNotEmpty() }
+            ?: regName.takeIf { it.isNotEmpty() }
+            ?: user?.email?.trim()?.takeIf { it.isNotEmpty() }
+            ?: authStateFlow.value.storedUsername.trim().takeIf { it.isNotEmpty() }
+            ?: "Správce"
+    }
+
+    private fun formatRevisionErrorMessage(err: Throwable, fallback: String): String {
+        val fsErr = unwrapFirestoreException(err)
+        return if (fsErr?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+            "Nedostatečná oprávnění v BDS Portálu pro zápis revize čipu (vyžadována role admin nebo správce)."
+        } else {
+            err.localizedMessage?.takeIf { it.isNotBlank() } ?: fallback
+        }
     }
 
     private fun currentDateKey(): String =
@@ -2185,6 +2768,7 @@ class MainViewModel(
         val handoverPreview: HandoverPreviewPayload?,
         val pendingImport: ParsedTable?,
         val availableUpdate: InfocipVerzeDocument?,
+        val revisionMode: RevisionModeUiState,
         val isBusy: Boolean
     )
 

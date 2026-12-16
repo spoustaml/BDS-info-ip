@@ -183,6 +183,20 @@ class BdsPortalRepository(
             }
             .getOrNull()
 
+    private fun safeParseRevizeCampaign(doc: DocumentSnapshot): RevizeCipuCampaignDocument? =
+        runCatching { RevizeCipuCampaignDocument.fromSnapshot(doc) }
+            .onFailure { err ->
+                Log.w(TAG, "Nepodařilo se načíst stav revize $COLLECTION_NASTAVENI/$DOC_REVIZE_CIPU: ${err.message}", err)
+            }
+            .getOrNull()
+
+    private fun safeParsePortalUserRole(doc: DocumentSnapshot): PortalUserRoleInfo? =
+        runCatching { PortalUserRoleInfo.fromSnapshot(doc) }
+            .onFailure { err ->
+                Log.w(TAG, "Nepodařilo se načíst roli uživatele $COLLECTION_USERS/${doc.id}: ${err.message}", err)
+            }
+            .getOrNull()
+
     /**
      * Real-time listener for shared handover form configuration & appearance (`nastaveni/predavaci_formular`).
      */
@@ -193,6 +207,37 @@ class BdsPortalRepository(
             .catch { error ->
                 unwrapAndLogFirestoreError(error, OperationType.GET, docRef.path)
                 throw error
+            }
+    }
+
+    /**
+     * Real-time listener for active chip revision campaign (`nastaveni/revize_cipu`).
+     */
+    fun observeRevizeCipuCampaign(): Flow<RevizeCipuCampaignDocument?> {
+        val docRef = db.collection(COLLECTION_NASTAVENI).document(DOC_REVIZE_CIPU)
+        return docRef.snapshots(MetadataChanges.INCLUDE)
+            .map(::safeParseRevizeCampaign)
+            .catch { error ->
+                unwrapAndLogFirestoreError(error, OperationType.GET, docRef.path)
+                throw error
+            }
+    }
+
+    /**
+     * Best-effort real-time listener for the signed-in user's BDS Portál role (`users/{uid}`).
+     */
+    fun observePortalUserRole(uid: String): Flow<PortalUserRoleInfo?> {
+        val cleanUid = uid.trim()
+        val docRef = db.collection(COLLECTION_USERS).document(cleanUid)
+        return docRef.snapshots(MetadataChanges.INCLUDE)
+            .map(::safeParsePortalUserRole)
+            .catch { error ->
+                val fsErr = unwrapFirestoreException(error)
+                if (fsErr == null && error is CancellationException) throw error
+                if (fsErr?.code != FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                    Log.w(TAG, "Nepodařilo se sledovat roli v $COLLECTION_USERS/$cleanUid", fsErr ?: error)
+                }
+                emit(null)
             }
     }
 
@@ -464,6 +509,69 @@ class BdsPortalRepository(
         }
     }
 
+    /**
+     * Marks a chip as physically verified in revision using ONLY the 6 fields allowed by
+     * BDS Portál `firestore.rules` (`revizeNutna`, `posledniRevize`, `reviziProvedl`, `revizeZdroj`,
+     * `revizePoznamka`, `updatedAt`). Never modifies `kartaCislo` or sends undocumented keys.
+     */
+    suspend fun verifyChipRevision(
+        kartaCislo: String,
+        performedBy: String,
+        note: String = "",
+        isOnline: Boolean = true
+    ): Result<FirestoreWriteOutcome> = updateCipFields(
+        kartaCislo = kartaCislo,
+        changes = buildVerifyChipRevisionUpdates(performedBy = performedBy, note = note),
+        isOnline = isOnline
+    )
+
+    /**
+     * Requests or cancels chip revision by updating ONLY `revizeNutna` and `updatedAt`.
+     */
+    suspend fun setChipRevisionRequired(
+        kartaCislo: String,
+        revizeNutna: Boolean,
+        isOnline: Boolean = true
+    ): Result<FirestoreWriteOutcome> = updateCipFields(
+        kartaCislo = kartaCislo,
+        changes = buildSetChipRevisionRequiredUpdates(revizeNutna = revizeNutna),
+        isOnline = isOnline
+    )
+
+    /**
+     * Best-effort audit log entry in `auditLogs` after chip verification.
+     * Failures are logged softly and never block or fail the chip verification itself.
+     */
+    suspend fun addRevisionAuditLog(
+        cip: CipDocument,
+        performedBy: String,
+        performedByEmail: String = "",
+        note: String = "",
+        isOnline: Boolean = true
+    ) {
+        val docRef = db.collection(COLLECTION_AUDIT_LOGS).document()
+        val payload = buildChipRevisionAuditLogMap(
+            cip = cip,
+            performedBy = performedBy,
+            performedByEmail = performedByEmail,
+            note = note
+        )
+        try {
+            val task = docRef.set(payload)
+            FirestoreOfflineSupport.awaitOptimisticWrite(
+                task = task,
+                isOnline = isOnline,
+                onAsyncFailure = { err ->
+                    Log.w(TAG, "Volitelný zápis do $COLLECTION_AUDIT_LOGS nebyl přijat: ${err.message}")
+                }
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Volitelný zápis do $COLLECTION_AUDIT_LOGS selhal: ${e.message}")
+        }
+    }
+
     suspend fun deleteCip(
         kartaCislo: String,
         isOnline: Boolean = true
@@ -522,8 +630,11 @@ class BdsPortalRepository(
         const val COLLECTION_CIPY = "cipy"
         const val COLLECTION_OBYVATELE = "obyvatele"
         const val COLLECTION_NASTAVENI = "nastaveni"
+        const val COLLECTION_USERS = "users"
+        const val COLLECTION_AUDIT_LOGS = "auditLogs"
         const val DOC_PREDAVACI_FORMULAR = "predavaci_formular"
         const val DOC_INFOCIP_VERZE = "infocip_verze"
+        const val DOC_REVIZE_CIPU = "revize_cipu"
         const val COLLECTION_PREDAVACI_PROTOKOLY = "predavaci_protokoly"
     }
 }

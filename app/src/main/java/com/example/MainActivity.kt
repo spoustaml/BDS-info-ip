@@ -101,6 +101,7 @@ import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.DatabaseScreen
 import com.example.ui.screens.HistoryScreen
 import com.example.ui.screens.RegistrationScreen
+import com.example.ui.screens.RevisionModeScreen
 import com.example.ui.screens.ScannerScreen
 import com.example.ui.theme.BdsIceBlueBg
 import com.example.ui.theme.BdsInfoChipTheme
@@ -569,15 +570,39 @@ private fun BdsAppRoot(
     }
     val regBadgeLabel = if (portal.isSignedIn) "Služby" else "Registrace"
 
-    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-        val useNavRail = maxWidth >= 700.dp
-
+    if (uiState.revisionMode.isActive) {
         Scaffold(
             modifier = Modifier.fillMaxSize(),
             containerColor = MaterialTheme.colorScheme.background,
             snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
-            contentWindowInsets = WindowInsets(0, 0, 0, 0),
-            topBar = {
+            contentWindowInsets = WindowInsets(0, 0, 0, 0)
+        ) { revPadding ->
+            RevisionModeScreen(
+                uiState = uiState,
+                onClose = viewModel::closeRevisionMode,
+                onAutoVerifyChange = viewModel::setRevisionAutoVerify,
+                onNoteChange = viewModel::updateRevisionNote,
+                onManualLookup = viewModel::onRevisionManualLookup,
+                onConfirmVerify = { cip, obyvatel, note ->
+                    viewModel.confirmVerifyRevisionEntry(cip = cip, obyvatel = obyvatel, note = note)
+                },
+                onInspectChip = { kartaCislo ->
+                    viewModel.openChipDetail(kartaCislo)
+                },
+                onClearSession = viewModel::clearRevisionSession,
+                modifier = Modifier.padding(revPadding)
+            )
+        }
+    } else {
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val useNavRail = maxWidth >= 700.dp
+
+            Scaffold(
+                modifier = Modifier.fillMaxSize(),
+                containerColor = MaterialTheme.colorScheme.background,
+                snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+                contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                topBar = {
                 Column(
                     modifier = Modifier
                         .background(MaterialTheme.colorScheme.surface)
@@ -707,6 +732,7 @@ private fun BdsAppRoot(
                                 },
                                 onGoogleSignInClick = triggerGoogleSignIn,
                                 onReconnectPortal = viewModel::reconnectPortalStreams,
+                                onStartRevisionMode = viewModel::openRevisionMode,
                                 onInspectScan = { item ->
                                     viewModel.openChipDetail(
                                         kartaCislo = item.calculatedId,
@@ -812,6 +838,7 @@ private fun BdsAppRoot(
             }
         }
     }
+    }
 
     // Active NFC, Manual Lookup or Live Chip Detail Popup
     val popupToShow = uiState.activeScanPopup
@@ -819,6 +846,7 @@ private fun BdsAppRoot(
         ScanResultDialog(
             popup = popupToShow,
             canEditDatabase = portal.canUse(AppServiceFeature.DATABASE_EDIT),
+            canPerformChipRevision = uiState.canPerformChipRevision,
             isAdmin = portal.isSignedIn && portal.isAdmin,
             allObyvatele = uiState.portalDb.obyvatele,
             onDismiss = viewModel::dismissScanPopup,
@@ -835,6 +863,8 @@ private fun BdsAppRoot(
             onDeactivateChip = viewModel::deactivateChipWithDesignation,
             onActivateChip = viewModel::activateChipWithDesignation,
             onChangeCategory = viewModel::changeChipCategory,
+            onVerifyChipRevision = viewModel::verifyChipFromDetail,
+            onToggleChipRevisionRequired = viewModel::setChipRevisionRequiredFromDetail,
             onInspectOtherChip = { kartaCislo ->
                 viewModel.openChipDetail(kartaCislo)
             },

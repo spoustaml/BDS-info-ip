@@ -32,8 +32,10 @@ import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Category
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.automirrored.filled.FactCheck
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.Group
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Nfc
@@ -47,6 +49,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -69,6 +72,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.example.R
 import com.example.data.firebase.CipDocument
 import com.example.data.firebase.CipKategorie
+import com.example.data.firebase.CipRevisionStatus
 import com.example.data.firebase.ObyvatelDocument
 import com.example.ui.ScanPopupState
 import com.example.ui.theme.AmberWarning
@@ -81,12 +85,15 @@ import com.example.ui.theme.CoralErrorBg
 import com.example.ui.theme.EmeraldSuccess
 import com.example.ui.theme.EmeraldSuccessBg
 import com.example.ui.theme.JetBrainsMonoFontFamily
+import java.text.SimpleDateFormat
+import java.util.Locale
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ScanResultDialog(
     popup: ScanPopupState,
     canEditDatabase: Boolean,
+    canPerformChipRevision: Boolean,
     isAdmin: Boolean,
     allObyvatele: List<ObyvatelDocument>,
     onDismiss: () -> Unit,
@@ -101,6 +108,8 @@ fun ScanResultDialog(
         customDesignation: String,
         customAktivni: Boolean
     ) -> Unit,
+    onVerifyChipRevision: (cip: CipDocument, note: String) -> Unit,
+    onToggleChipRevisionRequired: (cip: CipDocument, revizeNutna: Boolean) -> Unit,
     onInspectOtherChip: (kartaCislo: String) -> Unit,
     onOpenHandoverProtocol: () -> Unit
 ) {
@@ -110,6 +119,11 @@ fun ScanResultDialog(
     val isMatched = cip != null
     var showDeactivateConfirm by remember(cip?.kartaCislo) { mutableStateOf(false) }
     var showChangeCategoryDialog by remember(cip?.kartaCislo) { mutableStateOf(false) }
+    var showVerifyDeactivatedConfirm by remember(cip?.kartaCislo) { mutableStateOf(false) }
+    var revisionNoteInput by remember(cip?.kartaCislo) { mutableStateOf(cip?.revizePoznamka.orEmpty()) }
+    val revisionDateFormatter = remember {
+        SimpleDateFormat("d. M. yyyy HH:mm", Locale.forLanguageTag("cs-CZ"))
+    }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -346,20 +360,38 @@ fun ScanResultDialog(
                                     )
                                 }
                             }
-                            if (cip.revizeNutna) {
-                                Surface(
-                                    shape = RoundedCornerShape(6.dp),
-                                    color = AmberWarningBg,
-                                    border = BorderStroke(1.dp, AmberWarning.copy(alpha = 0.4f))
-                                ) {
-                                    Text(
-                                        text = "Nutná revize",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.Bold,
-                                        color = AmberWarning,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                    )
+                            when (cip.revisionStatus) {
+                                CipRevisionStatus.PENDING_REVISION -> {
+                                    Surface(
+                                        shape = RoundedCornerShape(6.dp),
+                                        color = AmberWarningBg,
+                                        border = BorderStroke(1.dp, AmberWarning.copy(alpha = 0.45f))
+                                    ) {
+                                        Text(
+                                            text = "Čeká na revizi",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = AmberWarning,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        )
+                                    }
                                 }
+                                CipRevisionStatus.VERIFIED -> {
+                                    Surface(
+                                        shape = RoundedCornerShape(6.dp),
+                                        color = EmeraldSuccessBg,
+                                        border = BorderStroke(1.dp, EmeraldSuccess.copy(alpha = 0.45f))
+                                    ) {
+                                        Text(
+                                            text = "Ověřeno v revizi",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = EmeraldSuccess,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                }
+                                CipRevisionStatus.NO_REVISION -> Unit
                             }
                         }
 
@@ -746,6 +778,192 @@ fun ScanResultDialog(
                             }
                         }
 
+                        // Stav revize section (synchronized in real time with BDS Portál)
+                        val revStatus = cip.revisionStatus
+                        val (revBadgeBg, revBadgeFg) = when (revStatus) {
+                            CipRevisionStatus.PENDING_REVISION -> AmberWarningBg to AmberWarning
+                            CipRevisionStatus.VERIFIED -> EmeraldSuccessBg to EmeraldSuccess
+                            CipRevisionStatus.NO_REVISION -> MaterialTheme.colorScheme.surfaceVariant to MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                        Surface(
+                            shape = MaterialTheme.shapes.medium,
+                            color = MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(
+                                width = 1.dp,
+                                color = when (revStatus) {
+                                    CipRevisionStatus.PENDING_REVISION -> AmberWarning.copy(alpha = 0.55f)
+                                    CipRevisionStatus.VERIFIED -> EmeraldSuccess.copy(alpha = 0.5f)
+                                    CipRevisionStatus.NO_REVISION -> MaterialTheme.colorScheme.outlineVariant
+                                }
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("chip_revision_status_card")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Filled.FactCheck,
+                                            contentDescription = null,
+                                            tint = BdsNavy,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = "Stav revize",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = BdsNavy
+                                        )
+                                    }
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = revBadgeBg,
+                                        border = BorderStroke(1.dp, revBadgeFg.copy(alpha = 0.35f)),
+                                        modifier = Modifier.testTag("chip_revision_status_badge")
+                                    ) {
+                                        Text(
+                                            text = revStatus.labelCs,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = revBadgeFg,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                }
+
+                                if (cip.posledniRevize != null ||
+                                    cip.reviziProvedl.isNotBlank() ||
+                                    cip.revizeZdroj.isNotBlank() ||
+                                    cip.revizePoznamka.isNotBlank()
+                                ) {
+                                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                                    cip.posledniRevize?.toDate()?.let { revDate ->
+                                        DetailKeyValueRow(
+                                            label = "Poslední revize",
+                                            value = revisionDateFormatter.format(revDate)
+                                        )
+                                    }
+                                    if (cip.reviziProvedl.isNotBlank()) {
+                                        DetailKeyValueRow(
+                                            label = "Ověřil",
+                                            value = cip.reviziProvedl
+                                        )
+                                    }
+                                    if (cip.revizeZdroj.isNotBlank()) {
+                                        DetailKeyValueRow(
+                                            label = "Zdroj",
+                                            value = cip.revizeZdroj
+                                        )
+                                    }
+                                    if (cip.revizePoznamka.isNotBlank()) {
+                                        DetailKeyValueRow(
+                                            label = "Poznámka",
+                                            value = cip.revizePoznamka
+                                        )
+                                    }
+                                } else {
+                                    Text(
+                                        text = if (cip.revizeNutna) {
+                                            "Čip je zařazen do revize a čeká na fyzické ověření."
+                                        } else {
+                                            "Tento čip zatím neprošel fyzickou revizí."
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+
+                                if (canPerformChipRevision) {
+                                    OutlinedTextField(
+                                        value = revisionNoteInput,
+                                        onValueChange = { revisionNoteInput = it.take(500) },
+                                        label = { Text("Poznámka k revizi (volitelná)") },
+                                        placeholder = { Text("např. Ověřeno NFC čtečkou") },
+                                        singleLine = true,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("detail_revision_note_input")
+                                    )
+
+                                    Button(
+                                        onClick = {
+                                            if (cip.aktivni) {
+                                                onVerifyChipRevision(cip, revisionNoteInput)
+                                            } else {
+                                                showVerifyDeactivatedConfirm = true
+                                            }
+                                        },
+                                        shape = RoundedCornerShape(10.dp),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = EmeraldSuccess,
+                                            contentColor = MaterialTheme.colorScheme.onPrimary
+                                        ),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 48.dp)
+                                            .testTag("verify_chip_revision_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.CheckCircle,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = "Ověřit čip v revizi",
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+
+                                    OutlinedButton(
+                                        onClick = {
+                                            onToggleChipRevisionRequired(cip, !cip.revizeNutna)
+                                        },
+                                        shape = RoundedCornerShape(10.dp),
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (cip.revizeNutna) {
+                                                MaterialTheme.colorScheme.outline
+                                            } else {
+                                                AmberWarning.copy(alpha = 0.7f)
+                                            }
+                                        ),
+                                        colors = ButtonDefaults.outlinedButtonColors(
+                                            contentColor = if (cip.revizeNutna) {
+                                                MaterialTheme.colorScheme.onSurface
+                                            } else {
+                                                AmberWarning
+                                            }
+                                        ),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 48.dp)
+                                            .testTag("toggle_chip_revision_required_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Flag,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = if (cip.revizeNutna) "Zrušit požadavek" else "Vyžádat revizi",
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
                         // Dedicated Deaktivovat / Aktivovat action button
                         if (cip.aktivni) {
                             OutlinedButton(
@@ -975,6 +1193,44 @@ fun ScanResultDialog(
                     onClick = { showDeactivateConfirm = false },
                     modifier = Modifier.testTag("cancel_deactivate_chip_button")
                 ) {
+                    Text("Zrušit")
+                }
+            }
+        )
+    }
+
+    if (showVerifyDeactivatedConfirm && cip != null) {
+        AlertDialog(
+            onDismissRequest = { showVerifyDeactivatedConfirm = false },
+            title = {
+                Text(
+                    text = "Ověřit deaktivovaný čip ${cip.kartaCislo}?",
+                    fontWeight = FontWeight.Bold,
+                    color = CoralError
+                )
+            },
+            text = {
+                Text(
+                    text = "Čip je označen jako DEAKTIVOVANÝ (aktivni = false). Skutečně chcete zapsat ověření v revizi?",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showVerifyDeactivatedConfirm = false
+                        onVerifyChipRevision(cip, revisionNoteInput)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = CoralError,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    )
+                ) {
+                    Text("Přesto ověřit", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showVerifyDeactivatedConfirm = false }) {
                     Text("Zrušit")
                 }
             }
