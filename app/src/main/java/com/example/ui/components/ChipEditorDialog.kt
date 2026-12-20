@@ -44,14 +44,15 @@ import androidx.compose.ui.window.DialogProperties
 import com.example.data.firebase.CipDocument
 import com.example.data.firebase.CipKategorie
 import com.example.data.firebase.ObyvatelDocument
+import com.example.data.firebase.formatChipDesignation
+import com.example.data.firebase.localTodayIsoDate
 import com.example.data.firebase.normalizeKartaCislo
 import com.example.ui.theme.BdsIceBlueBg
 import com.example.ui.theme.BdsIceBlueBorder
 import com.example.ui.theme.BdsNavy
+import com.example.ui.theme.CoralError
+import com.example.ui.theme.CoralErrorBg
 import com.example.ui.theme.JetBrainsMonoFontFamily
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 private val CP_OPTIONS = listOf("854", "855", "856", "857", "858", "UNI")
 
@@ -82,9 +83,7 @@ fun ChipEditorDialog(
     onDismiss: () -> Unit
 ) {
     val isEditing = existingCip != null
-    val defaultToday = remember {
-        SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
-    }
+    val defaultToday = remember { localTodayIsoDate() }
 
     var kartaCislo by remember(existingCip, initialChipId) {
         mutableStateOf(existingCip?.kartaCislo ?: initialChipId)
@@ -385,6 +384,44 @@ fun ChipEditorDialog(
                             .testTag("chip_name_input")
                     )
 
+                    val designationPreview = remember(
+                        aktivni,
+                        selectedBytId,
+                        cp,
+                        systemIdText,
+                        selectedObyvatel,
+                        puvodniOznaceni
+                    ) {
+                        formatChipDesignation(
+                            aktivni = aktivni,
+                            bytId = selectedBytId,
+                            cp = cp,
+                            systemId = systemIdText.toLongOrNull() ?: 0L,
+                            obyvatel = selectedObyvatel,
+                            rawLabel = puvodniOznaceni
+                        )
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (aktivni) BdsIceBlueBg.copy(alpha = 0.6f) else CoralErrorBg,
+                        border = BorderStroke(
+                            1.dp,
+                            if (aktivni) BdsIceBlueBorder else CoralError.copy(alpha = 0.45f)
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = if (aktivni) {
+                                "Výsledné označení (puvodniOznaceni): \"${designationPreview.ifEmpty { "—" }}\". Při aktivaci bez dveří se přiřadí výchozí dveře vchodu č.p. $cp."
+                            } else {
+                                "Deaktivovaný čip bude uložen s povoleneDvere = [] a označením \"deaktivován\". Přiřazení k bytu (bytId) a vchodu (cp) zůstane zachováno."
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (aktivni) BdsNavy else CoralError,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -430,17 +467,23 @@ fun ChipEditorDialog(
                     ) {
                         OutlinedTextField(
                             value = platnostOd,
-                            onValueChange = { platnostOd = it },
-                            label = { Text("Platnost od") },
+                            onValueChange = { },
+                            enabled = false,
+                            label = { Text("Platnost od (auto)") },
                             placeholder = { Text("YYYY-MM-DD") },
+                            supportingText = { Text("Nastaví se dnešní lokální datum ($defaultToday).") },
                             singleLine = true,
                             modifier = Modifier.weight(1f)
                         )
                         OutlinedTextField(
                             value = platnostDo,
-                            onValueChange = { platnostDo = it },
+                            onValueChange = { if (!isEditing) platnostDo = it },
+                            enabled = !isEditing,
                             label = { Text("Platnost do") },
                             placeholder = { Text("YYYY-MM-DD") },
+                            supportingText = if (isEditing) {
+                                { Text("Při úpravě se nemění.") }
+                            } else null,
                             singleLine = true,
                             modifier = Modifier.weight(1f)
                         )

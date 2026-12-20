@@ -197,6 +197,13 @@ class BdsPortalRepository(
             }
             .getOrNull()
 
+    private fun safeParsePristupoveDvere(doc: DocumentSnapshot): PristupoveDvereConfig =
+        runCatching { PristupoveDvereConfig.fromSnapshot(doc) }
+            .onFailure { err ->
+                Log.w(TAG, "Nepodařilo se načíst konfiguraci dveří $COLLECTION_NASTAVENI/$DOC_PRISTUPOVE_DVERE: ${err.message}", err)
+            }
+            .getOrDefault(PristupoveDvereConfig.defaultConfig())
+
     /**
      * Real-time listener for shared handover form configuration & appearance (`nastaveni/predavaci_formular`).
      */
@@ -207,6 +214,22 @@ class BdsPortalRepository(
             .catch { error ->
                 unwrapAndLogFirestoreError(error, OperationType.GET, docRef.path)
                 throw error
+            }
+    }
+
+    /**
+     * Real-time listener for shared controllers & doors config (`nastaveni/pristupove_dvere`).
+     * Falls back seamlessly to the default 5 controllers / 10 doors when absent or empty.
+     */
+    fun observePristupoveDvere(): Flow<PristupoveDvereConfig> {
+        val docRef = db.collection(COLLECTION_NASTAVENI).document(DOC_PRISTUPOVE_DVERE)
+        return docRef.snapshots(MetadataChanges.INCLUDE)
+            .map(::safeParsePristupoveDvere)
+            .catch { error ->
+                val fsErr = unwrapFirestoreException(error)
+                if (fsErr == null && error is CancellationException) throw error
+                unwrapAndLogFirestoreError(error, OperationType.GET, docRef.path)
+                emit(PristupoveDvereConfig.defaultConfig())
             }
     }
 
@@ -402,7 +425,7 @@ class BdsPortalRepository(
         val normalizedCip = cip.copy(kartaCislo = cleanId)
         val docRef = db.collection(COLLECTION_CIPY).document(cleanId)
         return try {
-            val task = docRef.set(normalizedCip.toFullMap(), SetOptions.merge())
+            val task = docRef.set(normalizedCip.toFullMap(markDirty = true), SetOptions.merge())
             val outcome = FirestoreOfflineSupport.awaitOptimisticWrite(
                 task = task,
                 isOnline = isOnline,
@@ -432,6 +455,7 @@ class BdsPortalRepository(
         require(changes.isNotEmpty()) { "Nebyla zadána žádná změna k uložení." }
         val payload = LinkedHashMap<String, Any?>(changes.size + 1).apply {
             putAll(changes)
+            remove("last_synced_at")
             put("updatedAt", FieldValue.serverTimestamp())
         }
         val docRef = db.collection(COLLECTION_CIPY).document(cleanId)
@@ -465,7 +489,11 @@ class BdsPortalRepository(
                     val cleanId = normalizeKartaCislo(cip.kartaCislo)
                     if (cleanId.isNotEmpty()) {
                         val docRef = db.collection(COLLECTION_CIPY).document(cleanId)
-                        batch.set(docRef, cip.copy(kartaCislo = cleanId).toFullMap(), SetOptions.merge())
+                        batch.set(
+                            docRef,
+                            cip.copy(kartaCislo = cleanId).toFullMap(markDirty = true),
+                            SetOptions.merge()
+                        )
                         count++
                     }
                 }
@@ -572,6 +600,65 @@ class BdsPortalRepository(
         }
     }
 
+    /**
+     * Updates `povoleneDvere` (max 50 unique door IDs), `platnostOd` (local YYYY-MM-DD),
+     * `sync_status = "dirty"`, `sync_error = ""`, and `updatedAt` on `cipy/{kartaCislo}`.
+     * Saving 0 doors automatically deactivates the chip (`aktivni = false`, `puvodniOznaceni = "deaktivován"`).
+     * Never alters `kartaCislo`, `bytId`, `cp`, `kategorie`, `platnostDo`, or `last_synced_at`.
+     */
+    suspend fun updateChipAllowedDoors(
+        kartaCislo: String,
+        selectedDoorIds: List<String>,
+        cip: CipDocument? = null,
+        obyvatel: ObyvatelDocument? = null,
+        activateChip: Boolean = false,
+        isOnline: Boolean = true
+    ): Result<FirestoreWriteOutcome> = updateCipFields(
+        kartaCislo = kartaCislo,
+        changes = buildUpdateChipAllowedDoorsUpdates(
+            selectedDoorIds = selectedDoorIds,
+            cip = cip,
+            obyvatel = obyvatel,
+            activateChip = activateChip
+        ),
+        isOnline = isOnline
+    )
+
+    /**
+     * Best-effort audit log entry in `audit_logs` after updating a chip's allowed doors.
+     */
+    suspend fun addDoorAccessAuditLog(
+        cip: CipDocument,
+        selectedDoorIds: List<String>,
+        config: PristupoveDvereConfig,
+        performedBy: String,
+        performedByEmail: String = "",
+        isOnline: Boolean = true
+    ) {
+        val docRef = db.collection(COLLECTION_DOOR_AUDIT_LOGS).document()
+        val payload = buildDoorAccessAuditLogMap(
+            cip = cip,
+            selectedDoorIds = selectedDoorIds,
+            config = config,
+            performedBy = performedBy,
+            performedByEmail = performedByEmail
+        )
+        try {
+            val task = docRef.set(payload)
+            FirestoreOfflineSupport.awaitOptimisticWrite(
+                task = task,
+                isOnline = isOnline,
+                onAsyncFailure = { err ->
+                    Log.w(TAG, "Volitelný zápis do $COLLECTION_DOOR_AUDIT_LOGS nebyl přijat: ${err.message}")
+                }
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Volitelný zápis do $COLLECTION_DOOR_AUDIT_LOGS selhal: ${e.message}")
+        }
+    }
+
     suspend fun deleteCip(
         kartaCislo: String,
         isOnline: Boolean = true
@@ -632,9 +719,11 @@ class BdsPortalRepository(
         const val COLLECTION_NASTAVENI = "nastaveni"
         const val COLLECTION_USERS = "users"
         const val COLLECTION_AUDIT_LOGS = "auditLogs"
+        const val COLLECTION_DOOR_AUDIT_LOGS = "audit_logs"
         const val DOC_PREDAVACI_FORMULAR = "predavaci_formular"
         const val DOC_INFOCIP_VERZE = "infocip_verze"
         const val DOC_REVIZE_CIPU = "revize_cipu"
+        const val DOC_PRISTUPOVE_DVERE = "pristupove_dvere"
         const val COLLECTION_PREDAVACI_PROTOKOLY = "predavaci_protokoly"
     }
 }

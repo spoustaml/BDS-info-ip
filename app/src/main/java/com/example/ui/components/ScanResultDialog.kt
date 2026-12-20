@@ -34,6 +34,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.automirrored.filled.FactCheck
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.DoorFront
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.Group
@@ -74,6 +75,7 @@ import com.example.data.firebase.CipDocument
 import com.example.data.firebase.CipKategorie
 import com.example.data.firebase.CipRevisionStatus
 import com.example.data.firebase.ObyvatelDocument
+import com.example.data.firebase.PristupoveDvereConfig
 import com.example.ui.ScanPopupState
 import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.AmberWarningBg
@@ -94,7 +96,9 @@ fun ScanResultDialog(
     popup: ScanPopupState,
     canEditDatabase: Boolean,
     canPerformChipRevision: Boolean,
+    canManageDoorAccess: Boolean,
     isAdmin: Boolean,
+    pristupoveDvereConfig: PristupoveDvereConfig,
     allObyvatele: List<ObyvatelDocument>,
     onDismiss: () -> Unit,
     onAddOrEditChip: (prefillId: String, existing: CipDocument?) -> Unit,
@@ -110,6 +114,7 @@ fun ScanResultDialog(
     ) -> Unit,
     onVerifyChipRevision: (cip: CipDocument, note: String) -> Unit,
     onToggleChipRevisionRequired: (cip: CipDocument, revizeNutna: Boolean) -> Unit,
+    onOpenDoorAccessEditor: (CipDocument) -> Unit,
     onInspectOtherChip: (kartaCislo: String) -> Unit,
     onOpenHandoverProtocol: () -> Unit
 ) {
@@ -393,7 +398,11 @@ fun ScanResultDialog(
                                 }
                                 CipRevisionStatus.NO_REVISION -> Unit
                             }
+                            ChipSyncStatusBadge(status = cip.resolvedSyncStatus)
                         }
+
+                        // Two-step controller sync status card (VARNET AC800NT2 / iCCard3000.mdb)
+                        ChipSyncStatusDetailCard(cip = cip)
 
                         // Dedicated Category card (read-only for regular/signed-out users; admin can change)
                         Surface(
@@ -477,12 +486,19 @@ fun ScanResultDialog(
                                             modifier = Modifier.size(18.dp)
                                         )
                                         Spacer(modifier = Modifier.width(8.dp))
-                                        Text(
-                                            text = obyvatel?.cpAndProstorLabel ?: "Byt ${cip.bytId}",
-                                            style = MaterialTheme.typography.titleMedium,
-                                            fontWeight = FontWeight.Bold,
-                                            color = BdsNavy
-                                        )
+                                        Column {
+                                            Text(
+                                                text = "Vlastnictví čipu • Domovský vchod ${cip.cp}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                            Text(
+                                                text = obyvatel?.cpAndProstorLabel ?: "Byt ${cip.bytId}",
+                                                style = MaterialTheme.typography.titleMedium,
+                                                fontWeight = FontWeight.Bold,
+                                                color = BdsNavy
+                                            )
+                                        }
                                     }
 
                                     if (obyvatel == null) {
@@ -724,12 +740,19 @@ fun ScanResultDialog(
                                             modifier = Modifier.size(18.dp)
                                         )
                                         Spacer(modifier = Modifier.width(8.dp))
-                                        Text(
-                                            text = "Servisní / rezervní čip (bez bytu)",
-                                            style = MaterialTheme.typography.titleSmall,
-                                            fontWeight = FontWeight.Bold,
-                                            color = BdsNavy
-                                        )
+                                        Column {
+                                            Text(
+                                                text = "Vlastnictví čipu • Domovský vchod ${cip.cp}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                            Text(
+                                                text = "Servisní / rezervní čip (bez bytu)",
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = BdsNavy
+                                            )
+                                        }
                                     }
                                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                                     DetailKeyValueRow(
@@ -744,6 +767,193 @@ fun ScanResultDialog(
                                         label = "Vchod (č.p.)",
                                         value = cip.cp
                                     )
+                                }
+                            }
+                        }
+
+                        // Dedicated Allowed Doors card ("Otevírané dveře")
+                        val doorAccess = remember(cip.kartaCislo, cip.povoleneDvere, cip.cp, cip.kategorie, pristupoveDvereConfig) {
+                            pristupoveDvereConfig.resolveChipDoorAccess(cip)
+                        }
+                        Surface(
+                            shape = MaterialTheme.shapes.medium,
+                            color = if (doorAccess.hasExtendedAccess) {
+                                AmberWarningBg.copy(alpha = 0.5f)
+                            } else {
+                                MaterialTheme.colorScheme.surface
+                            },
+                            border = BorderStroke(
+                                width = 1.dp,
+                                color = when {
+                                    doorAccess.hasExtendedAccess -> AmberWarning.copy(alpha = 0.65f)
+                                    doorAccess.effectiveDoorIds.isEmpty() -> CoralError.copy(alpha = 0.5f)
+                                    else -> BdsIceBlueBorder
+                                }
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("chip_allowed_doors_card")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(
+                                            imageVector = Icons.Filled.DoorFront,
+                                            contentDescription = null,
+                                            tint = if (doorAccess.hasExtendedAccess) AmberWarning else BdsNavy,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = "Otevírané dveře",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = BdsNavy
+                                        )
+                                    }
+                                    when {
+                                        doorAccess.hasExtendedAccess -> {
+                                            Surface(
+                                                shape = RoundedCornerShape(8.dp),
+                                                color = AmberWarningBg,
+                                                border = BorderStroke(1.dp, AmberWarning.copy(alpha = 0.5f)),
+                                                modifier = Modifier.testTag("chip_extended_access_badge")
+                                            ) {
+                                                Text(
+                                                    text = "Rozšířený přístup (${doorAccess.extendedBadgeLabel})",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = AmberWarning,
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                                )
+                                            }
+                                        }
+                                        doorAccess.effectiveDoorIds.isEmpty() -> {
+                                            Surface(
+                                                shape = RoundedCornerShape(8.dp),
+                                                color = CoralErrorBg,
+                                                border = BorderStroke(1.dp, CoralError.copy(alpha = 0.45f))
+                                            ) {
+                                                Text(
+                                                    text = "Žádné dveře",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = CoralError,
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                                )
+                                            }
+                                        }
+                                        doorAccess.opensAllActiveDoors -> {
+                                            Surface(
+                                                shape = RoundedCornerShape(8.dp),
+                                                color = EmeraldSuccessBg,
+                                                border = BorderStroke(1.dp, EmeraldSuccess.copy(alpha = 0.45f))
+                                            ) {
+                                                Text(
+                                                    text = "Všechny dveře",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = EmeraldSuccess,
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if (doorAccess.effectiveDoors.isNotEmpty() || doorAccess.unknownDoorIds.isNotEmpty()) {
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        doorAccess.effectiveDoors.forEach { door ->
+                                            val isExtraDoor = !doorAccess.isServiceOrUni &&
+                                                !door.cp.equals(cip.cp.trim(), ignoreCase = true)
+                                            Surface(
+                                                shape = RoundedCornerShape(6.dp),
+                                                color = if (isExtraDoor) AmberWarningBg else BdsIceBlueBg,
+                                                border = BorderStroke(
+                                                    1.dp,
+                                                    if (isExtraDoor) AmberWarning.copy(alpha = 0.5f) else BdsIceBlueBorder
+                                                )
+                                            ) {
+                                                Text(
+                                                    text = door.displayShort,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontFamily = JetBrainsMonoFontFamily,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = if (isExtraDoor) AmberWarning else BdsNavy,
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                                )
+                                            }
+                                        }
+                                        doorAccess.unknownDoorIds.forEach { unknownId ->
+                                            Surface(
+                                                shape = RoundedCornerShape(6.dp),
+                                                color = CoralErrorBg,
+                                                border = BorderStroke(1.dp, CoralError.copy(alpha = 0.4f))
+                                            ) {
+                                                Text(
+                                                    text = unknownId,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontFamily = JetBrainsMonoFontFamily,
+                                                    color = CoralError,
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    Text(
+                                        text = "Čip nemá povolen vstup přes žádné dveře.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = CoralError
+                                    )
+                                }
+
+                                if (doorAccess.isDefaultDerived) {
+                                    Text(
+                                        text = if (doorAccess.isServiceOrUni) {
+                                            "(výchozí pro servis / UNI)"
+                                        } else {
+                                            "(výchozí dle domovského vchodu)"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontStyle = androidx.compose.ui.text.font.FontStyle.Italic,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+
+                                if (canManageDoorAccess) {
+                                    OutlinedButton(
+                                        onClick = { onOpenDoorAccessEditor(cip) },
+                                        shape = RoundedCornerShape(10.dp),
+                                        border = BorderStroke(1.dp, BdsNavy.copy(alpha = 0.65f)),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 48.dp)
+                                            .testTag("edit_chip_doors_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.DoorFront,
+                                            contentDescription = null,
+                                            tint = BdsNavy,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = "Upravit dveře",
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = BdsNavy
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1169,7 +1379,7 @@ fun ScanResultDialog(
             },
             text = {
                 Text(
-                    text = "Čip bude označen jako deaktivovaný (aktivni = false, puvodniOznaceni = \"deaktivován\"). Přiřazení k bytu a vchodu (${cip.bytId ?: "bez bytu"}, č.p. ${cip.cp}) zůstane zachováno.",
+                    text = "Čip bude označen jako deaktivovaný (aktivni = false, povoleneDvere = [], puvodniOznaceni = \"deaktivován\", platnostOd = dnešní datum). Přiřazení k bytu a vchodu (${cip.bytId ?: "bez bytu"}, č.p. ${cip.cp}) zůstane zachováno.",
                     style = MaterialTheme.typography.bodyMedium
                 )
             },

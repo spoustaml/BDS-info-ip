@@ -90,6 +90,7 @@ import com.example.ui.components.AppUpdateLauncher
 import com.example.ui.components.BdsConnectionFooter
 import com.example.ui.components.BdsTopHeader
 import com.example.ui.components.ChipEditorDialog
+import com.example.ui.components.DoorAccessDialog
 import com.example.ui.components.HandoverPreviewDialog
 import com.example.ui.components.HandoverProtocolDialog
 import com.example.ui.components.ImportMappingDialog
@@ -389,6 +390,7 @@ private fun BdsAppRoot(
     var showSecurityDialog by remember { mutableStateOf(false) }
     var showAppInfoDialog by remember { mutableStateOf(false) }
     var editorDialogState by remember { mutableStateOf<EditorDialogState?>(null) }
+    var doorAccessEditorRequest by remember { mutableStateOf<Pair<CipDocument, Boolean>?>(null) }
     var restrictedFeaturePrompt by remember { mutableStateOf<AppServiceFeature?>(null) }
 
     val guardFeature: (AppServiceFeature, () -> Unit) -> Unit = { feature, action ->
@@ -750,6 +752,7 @@ private fun BdsAppRoot(
                                 onViewModeChange = viewModel::updateDatabaseViewMode,
                                 onCpFilterChange = viewModel::updateCpFilter,
                                 onChipStatusFilterChange = viewModel::updateChipStatusFilter,
+                                onChipDoorFilterChange = viewModel::updateChipDoorFilter,
                                 onImportExcelClick = {
                                     guardFeature(AppServiceFeature.EXCEL_IMPORT) {
                                         launchExcelPicker()
@@ -847,7 +850,9 @@ private fun BdsAppRoot(
             popup = popupToShow,
             canEditDatabase = portal.canUse(AppServiceFeature.DATABASE_EDIT),
             canPerformChipRevision = uiState.canPerformChipRevision,
+            canManageDoorAccess = uiState.canManageDoorAccess,
             isAdmin = portal.isSignedIn && portal.isAdmin,
+            pristupoveDvereConfig = uiState.portalDb.pristupoveDvereConfig,
             allObyvatele = uiState.portalDb.obyvatele,
             onDismiss = viewModel::dismissScanPopup,
             onAddOrEditChip = { prefillId, existing ->
@@ -861,16 +866,48 @@ private fun BdsAppRoot(
                 }
             },
             onDeactivateChip = viewModel::deactivateChipWithDesignation,
-            onActivateChip = viewModel::activateChipWithDesignation,
+            onActivateChip = { cip, obyvatel ->
+                val effectiveDoors = uiState.portalDb.pristupoveDvereConfig
+                    .resolveChipDoorAccess(cip)
+                    .effectiveDoorIds
+                if (effectiveDoors.isEmpty()) {
+                    doorAccessEditorRequest = cip to true
+                } else {
+                    viewModel.activateChipWithDesignation(cip, obyvatel, effectiveDoors)
+                }
+            },
             onChangeCategory = viewModel::changeChipCategory,
             onVerifyChipRevision = viewModel::verifyChipFromDetail,
             onToggleChipRevisionRequired = viewModel::setChipRevisionRequiredFromDetail,
+            onOpenDoorAccessEditor = { cip -> doorAccessEditorRequest = cip to false },
             onInspectOtherChip = { kartaCislo ->
                 viewModel.openChipDetail(kartaCislo)
             },
             onOpenHandoverProtocol = {
                 viewModel.openHandoverFromScan(popupToShow)
             }
+        )
+    }
+
+    // Door Access Editor Dialog (`nastaveni/pristupove_dvere` -> `cipy/{kartaCislo}.povoleneDvere`)
+    val editingDoorRequest = doorAccessEditorRequest
+    if (editingDoorRequest != null) {
+        val (editingDoorChip, isActivatingDoorFlow) = editingDoorRequest
+        val liveDoorChip = uiState.portalDb.cipyById[editingDoorChip.kartaCislo] ?: editingDoorChip
+        val linkedResident = liveDoorChip.bytId?.let { uiState.portalDb.obyvateleById[it] }
+        DoorAccessDialog(
+            cip = liveDoorChip,
+            obyvatel = linkedResident,
+            config = uiState.portalDb.pristupoveDvereConfig,
+            isActivating = isActivatingDoorFlow,
+            onSave = { selectedDoorIds ->
+                viewModel.updateChipDoorAccess(
+                    cip = liveDoorChip,
+                    selectedDoorIds = selectedDoorIds,
+                    activateChip = isActivatingDoorFlow
+                )
+            },
+            onDismiss = { doorAccessEditorRequest = null }
         )
     }
 

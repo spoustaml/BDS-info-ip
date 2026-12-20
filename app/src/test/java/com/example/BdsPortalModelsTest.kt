@@ -209,17 +209,23 @@ class BdsPortalModelsTest {
     }
 
     @Test
-    fun `buildDeactivateChipUpdates sets aktivni false and puvodniOznaceni deaktivovan with updatedAt`() {
-        val updates = com.example.data.firebase.buildDeactivateChipUpdates()
+    fun `buildDeactivateChipUpdates sets aktivni false, empty doors, puvodniOznaceni deaktivovan, and local platnostOd with updatedAt`() {
+        val updates = com.example.data.firebase.buildDeactivateChipUpdates(todayIso = "2026-12-20")
         assertEquals(false, updates["aktivni"])
+        assertEquals(emptyList<String>(), updates["povoleneDvere"])
         assertEquals("deaktivován", updates["puvodniOznaceni"])
+        assertEquals("2026-12-20", updates["platnostOd"])
+        assertEquals("dirty", updates["sync_status"])
+        assertEquals("", updates["sync_error"])
         assertEquals(com.google.firebase.firestore.FieldValue.serverTimestamp(), updates["updatedAt"])
         assertEquals(false, updates.containsKey("bytId"))
         assertEquals(false, updates.containsKey("cp"))
+        assertEquals(false, updates.containsKey("platnostDo"))
+        assertEquals(false, updates.containsKey("last_synced_at"))
     }
 
     @Test
-    fun `buildActivateChipUpdates restores puvodniOznaceni from deaktivovan to apartment designation with updatedAt`() {
+    fun `buildActivateChipUpdates restores puvodniOznaceni to UNIT - CP and validates non-empty doors`() {
         val ob = ObyvatelDocument(
             bytId = "857-BYT-21",
             cp = "857",
@@ -228,29 +234,57 @@ class BdsPortalModelsTest {
         val restoredUpdates = com.example.data.firebase.buildActivateChipUpdates(
             currentDesignation = "deaktivován",
             obyvatel = ob,
-            bytId = "857-BYT-21"
+            bytId = "857-BYT-21",
+            cp = "857",
+            selectedDoorIds = listOf("857-hlavni"),
+            todayIso = "2026-12-20"
         )
         assertEquals(true, restoredUpdates["aktivni"])
-        assertEquals("BYT 21", restoredUpdates["puvodniOznaceni"])
+        assertEquals("BYT 21 - 857", restoredUpdates["puvodniOznaceni"])
+        assertEquals(listOf("857-hlavni"), restoredUpdates["povoleneDvere"])
+        assertEquals("2026-12-20", restoredUpdates["platnostOd"])
+        assertEquals("dirty", restoredUpdates["sync_status"])
+        assertEquals("", restoredUpdates["sync_error"])
+        assertEquals(false, restoredUpdates.containsKey("platnostDo"))
         assertEquals(com.google.firebase.firestore.FieldValue.serverTimestamp(), restoredUpdates["updatedAt"])
 
         val fallbackFromBytId = com.example.data.firebase.buildActivateChipUpdates(
             currentDesignation = "deaktivovan",
             obyvatel = null,
-            bytId = "857-BYT-21"
+            bytId = "857-BYT-21",
+            cp = "857",
+            todayIso = "2026-12-20"
         )
         assertEquals(true, fallbackFromBytId["aktivni"])
-        assertEquals("BYT 21", fallbackFromBytId["puvodniOznaceni"])
+        assertEquals("BYT 21 - 857", fallbackFromBytId["puvodniOznaceni"])
+        assertEquals("2026-12-20", fallbackFromBytId["platnostOd"])
         assertEquals(com.google.firebase.firestore.FieldValue.serverTimestamp(), fallbackFromBytId["updatedAt"])
 
-        val customPreserved = com.example.data.firebase.buildActivateChipUpdates(
+        val unassignedCustom = com.example.data.firebase.buildActivateChipUpdates(
             currentDesignation = "ÚKLID",
-            obyvatel = ob,
-            bytId = "857-BYT-21"
+            obyvatel = null,
+            bytId = null,
+            cp = "UNI",
+            systemId = 520L,
+            todayIso = "2026-12-20"
         )
-        assertEquals(true, customPreserved["aktivni"])
-        assertEquals(com.google.firebase.firestore.FieldValue.serverTimestamp(), customPreserved["updatedAt"])
-        assertEquals(false, customPreserved.containsKey("puvodniOznaceni"))
+        assertEquals(true, unassignedCustom["aktivni"])
+        assertEquals("ÚKLID", unassignedCustom["puvodniOznaceni"])
+        assertEquals(com.google.firebase.firestore.FieldValue.serverTimestamp(), unassignedCustom["updatedAt"])
+
+        var threwOnEmptyDoors = false
+        try {
+            com.example.data.firebase.buildActivateChipUpdates(
+                currentDesignation = "deaktivován",
+                obyvatel = ob,
+                bytId = "857-BYT-21",
+                cp = "857",
+                selectedDoorIds = emptyList()
+            )
+        } catch (_: IllegalArgumentException) {
+            threwOnEmptyDoors = true
+        }
+        assertEquals(true, threwOnEmptyDoors)
     }
 
     @Test
@@ -457,31 +491,41 @@ class BdsPortalModelsTest {
 
         val rezerva = com.example.data.firebase.buildChangeChipCategoryUpdates(
             cip = baseCip,
-            targetKategorie = CipKategorie.REZERVA
+            targetKategorie = CipKategorie.REZERVA,
+            todayIso = "2026-12-20"
         )
         assertEquals("rezerva", rezerva["kategorie"])
         assertNull(rezerva["bytId"])
         assertEquals("857", rezerva["cp"])
         assertEquals(false, rezerva["aktivni"])
-        assertEquals("42", rezerva["puvodniOznaceni"])
+        assertEquals(emptyList<String>(), rezerva["povoleneDvere"])
+        assertEquals("deaktivován", rezerva["puvodniOznaceni"])
+        assertEquals("2026-12-20", rezerva["platnostOd"])
+        assertEquals(false, rezerva.containsKey("platnostDo"))
         assertEquals(serverTs, rezerva["updatedAt"])
 
         val rezervaNoSystemId = com.example.data.firebase.buildChangeChipCategoryUpdates(
             cip = baseCip.copy(systemId = 0L),
-            targetKategorie = CipKategorie.REZERVA
+            targetKategorie = CipKategorie.REZERVA,
+            todayIso = "2026-12-20"
         )
-        assertEquals("", rezervaNoSystemId["puvodniOznaceni"])
+        assertEquals("deaktivován", rezervaNoSystemId["puvodniOznaceni"])
+        assertEquals(emptyList<String>(), rezervaNoSystemId["povoleneDvere"])
 
         val servis = com.example.data.firebase.buildChangeChipCategoryUpdates(
             cip = baseCip,
             targetKategorie = CipKategorie.SERVIS,
-            customDesignation = "  ÚKLID  "
+            customDesignation = "  ÚKLID  ",
+            defaultDoorIds = listOf("854-hlavni", "855-hlavni"),
+            todayIso = "2026-12-20"
         )
         assertEquals("servis", servis["kategorie"])
         assertNull(servis["bytId"])
         assertEquals("UNI", servis["cp"])
         assertEquals(true, servis["aktivni"])
         assertEquals("ÚKLID", servis["puvodniOznaceni"])
+        assertEquals(listOf("854-hlavni", "855-hlavni"), servis["povoleneDvere"])
+        assertEquals("2026-12-20", servis["platnostOd"])
         assertEquals(serverTs, servis["updatedAt"])
 
         val resident = ObyvatelDocument(
@@ -493,13 +537,17 @@ class BdsPortalModelsTest {
         val nebyt = com.example.data.firebase.buildChangeChipCategoryUpdates(
             cip = baseCip.copy(bytId = null, cp = "UNI", aktivni = false),
             targetKategorie = CipKategorie.NEBYT,
-            selectedObyvatel = resident
+            selectedObyvatel = resident,
+            defaultDoorIds = listOf("856-hlavni", "856-zadni"),
+            todayIso = "2026-12-20"
         )
         assertEquals("nebyt", nebyt["kategorie"])
         assertEquals("856-NEBYT-2", nebyt["bytId"])
         assertEquals("856", nebyt["cp"])
         assertEquals(true, nebyt["aktivni"])
-        assertEquals("NEBYT 2", nebyt["puvodniOznaceni"])
+        assertEquals("NEBYT 2 - 856", nebyt["puvodniOznaceni"])
+        assertEquals(listOf("856-hlavni", "856-zadni"), nebyt["povoleneDvere"])
+        assertEquals("2026-12-20", nebyt["platnostOd"])
         assertEquals(serverTs, nebyt["updatedAt"])
 
         val ostatni = com.example.data.firebase.buildChangeChipCategoryUpdates(
@@ -507,13 +555,16 @@ class BdsPortalModelsTest {
             targetKategorie = CipKategorie.OSTATNI,
             customCp = "UNI",
             customDesignation = "KOČÁRKÁRNA",
-            customAktivni = true
+            customAktivni = true,
+            defaultDoorIds = listOf("854-hlavni"),
+            todayIso = "2026-12-20"
         )
         assertEquals("ostatni", ostatni["kategorie"])
         assertNull(ostatni["bytId"])
         assertEquals("UNI", ostatni["cp"])
         assertEquals(true, ostatni["aktivni"])
         assertEquals("KOČÁRKÁRNA", ostatni["puvodniOznaceni"])
+        assertEquals("2026-12-20", ostatni["platnostOd"])
         assertEquals(serverTs, ostatni["updatedAt"])
     }
 
@@ -868,6 +919,436 @@ class BdsPortalModelsTest {
         assertEquals("Ověřeno NFC", audit["details"])
         assertEquals(com.google.firebase.firestore.FieldValue.serverTimestamp(), audit["timestamp"])
     }
+
+    @Test
+    fun `PristupoveDvereConfig defaultConfig provides 5 controllers and 10 doors and parses dynamic Firestore maps`() {
+        val defaults = com.example.data.firebase.PristupoveDvereConfig.defaultConfig()
+        assertEquals(false, defaults.isLoadedFromFirestore)
+        assertEquals(5, defaults.kontrolery.size)
+        assertEquals(10, defaults.dvere.size)
+        assertEquals("ctrl-854", defaults.kontrolery.first().id)
+        assertEquals("854-hlavni", defaults.dvere.first().id)
+        assertEquals("854-H", defaults.dvere.first().zkratka)
+        assertEquals("858-zadni", defaults.dvere.last().id)
+        assertEquals("858-Z", defaults.dvere.last().zkratka)
+
+        // Empty map falls back cleanly to defaults
+        val fallback = com.example.data.firebase.PristupoveDvereConfig.fromMap(emptyMap())
+        assertEquals(5, fallback.kontrolery.size)
+        assertEquals(10, fallback.dvere.size)
+        assertEquals(false, fallback.isLoadedFromFirestore)
+
+        // Dynamic config with extra shared controller and door
+        val dynamic = com.example.data.firebase.PristupoveDvereConfig.fromMap(
+            mapOf(
+                "kontrolery" to listOf(
+                    mapOf("id" to "ctrl-854", "nazev" to "Kontrolér č.p. 854", "cp" to "854", "poznamka" to "Rozvaděč"),
+                    mapOf("id" to "ctrl-spol", "nazev" to "Společný kontrolér", "cp" to "SPOLECNE")
+                ),
+                "dvere" to listOf(
+                    mapOf("id" to "854-hlavni", "kontrolerId" to "ctrl-854", "cp" to "854", "nazev" to "Hlavní 854", "zkratka" to "854-H", "poradi" to 1, "aktivni" to true),
+                    mapOf("id" to "garaz", "kontrolerId" to "ctrl-spol", "cp" to "SPOLECNE", "nazev" to "Garáž", "zkratka" to "GAR", "poradi" to 2, "aktivni" to true),
+                    mapOf("id" to "stary", "kontrolerId" to "ctrl-neznamy", "cp" to "999", "nazev" to "Staré dveře", "zkratka" to "OLD", "poradi" to 3, "aktivni" to false)
+                )
+            )
+        )
+        assertEquals(true, dynamic.isLoadedFromFirestore)
+        assertEquals(2, dynamic.kontrolery.size)
+        assertEquals(3, dynamic.dvere.size)
+        assertEquals("Rozvaděč", dynamic.kontrolery.first().poznamka)
+        val grouped = dynamic.groupedDoorsByController()
+        assertEquals(3, grouped.size) // includes fallback group for orphan door
+        assertEquals("Ostatní dveře", grouped.last().first.nazev)
+    }
+
+    @Test
+    fun `CipDocument distinguishes null povoleneDvere from explicit empty list and resolves access rules`() {
+        val config = com.example.data.firebase.PristupoveDvereConfig.defaultConfig()
+
+        val absentCip = CipDocument.fromMap(
+            docId = "100",
+            data = mapOf("kartaCislo" to "100", "cp" to "854", "kategorie" to "byt", "aktivni" to true)
+        )
+        assertNull(absentCip.povoleneDvere)
+        val absentSummary = config.resolveChipDoorAccess(absentCip)
+        assertEquals(true, absentSummary.isDefaultDerived)
+        assertEquals(listOf("854-hlavni", "854-zadni"), absentSummary.effectiveDoorIds)
+        assertEquals("854-H, 854-Z", absentSummary.compactLabel)
+        assertEquals(false, absentSummary.hasExtendedAccess)
+
+        val emptyCip = CipDocument.fromMap(
+            docId = "101",
+            data = mapOf(
+                "kartaCislo" to "101",
+                "cp" to "854",
+                "kategorie" to "byt",
+                "povoleneDvere" to emptyList<String>()
+            )
+        )
+        assertEquals(emptyList<String>(), emptyCip.povoleneDvere)
+        val emptySummary = config.resolveChipDoorAccess(emptyCip)
+        assertEquals(false, emptySummary.isDefaultDerived)
+        assertEquals(emptyList<String>(), emptySummary.effectiveDoorIds)
+        assertEquals("Žádné dveře", emptySummary.compactLabel)
+        assertEquals(false, emptySummary.hasExtendedAccess)
+
+        val servisCip = CipDocument.fromMap(
+            docId = "102",
+            data = mapOf("kartaCislo" to "102", "cp" to "UNI", "kategorie" to "servis", "aktivni" to true)
+        )
+        val servisSummary = config.resolveChipDoorAccess(servisCip)
+        assertEquals(true, servisSummary.isDefaultDerived)
+        assertEquals(true, servisSummary.opensAllActiveDoors)
+        assertEquals("Všechny dveře", servisSummary.compactLabel)
+        assertEquals(false, servisSummary.hasExtendedAccess)
+
+        val extendedCip = CipDocument.fromMap(
+            docId = "103",
+            data = mapOf(
+                "kartaCislo" to "103",
+                "cp" to "854",
+                "kategorie" to "byt",
+                "povoleneDvere" to listOf("854-hlavni", "856-zadni", "854-hlavni")
+            )
+        )
+        val extSummary = config.resolveChipDoorAccess(extendedCip)
+        assertEquals(false, extSummary.isDefaultDerived)
+        assertEquals(listOf("854-hlavni", "856-zadni"), extSummary.effectiveDoorIds)
+        assertEquals(true, extSummary.hasExtendedAccess)
+        assertEquals(listOf("856"), extSummary.extraCps)
+        assertEquals("+ č.p. 856", extSummary.extendedBadgeLabel)
+    }
+
+    @Test
+    fun `buildUpdateChipAllowedDoorsUpdates, audit log builder, and string write permissions match BDS Portal rules`() {
+        val serverTs = com.google.firebase.firestore.FieldValue.serverTimestamp()
+        val oversized = (1..60).map { "door-$it" } + listOf("door-1", "   ")
+        val updates = com.example.data.firebase.buildUpdateChipAllowedDoorsUpdates(
+            selectedDoorIds = oversized,
+            todayIso = "2026-12-20"
+        )
+        assertEquals(setOf("povoleneDvere", "platnostOd", "sync_status", "sync_error", "updatedAt"), updates.keys)
+        assertEquals("2026-12-20", updates["platnostOd"])
+        assertEquals("dirty", updates["sync_status"])
+        assertEquals("", updates["sync_error"])
+        assertEquals(false, updates.containsKey("last_synced_at"))
+        assertEquals(false, updates.containsKey("platnostDo"))
+        assertEquals(serverTs, updates["updatedAt"])
+        @Suppress("UNCHECKED_CAST")
+        val savedDoors = updates["povoleneDvere"] as List<String>
+        assertEquals(50, savedDoors.size)
+        assertEquals("door-1", savedDoors.first())
+        assertEquals("door-50", savedDoors.last())
+
+        val config = com.example.data.firebase.PristupoveDvereConfig.defaultConfig()
+        val cip = CipDocument(kartaCislo = "24853086", cp = "854", bytId = "854-BYT-1")
+        val audit = com.example.data.firebase.buildDoorAccessAuditLogMap(
+            cip = cip,
+            selectedDoorIds = listOf("854-hlavni", "856-zadni"),
+            config = config,
+            performedBy = "Správce",
+            performedByEmail = "spravce@bds.cz"
+        )
+        assertEquals("Změna přístupů ke dveřím čipu", audit["action"])
+        assertEquals("24853086", audit["target"])
+        assertEquals("Správce", audit["user"])
+        assertEquals("spravce@bds.cz", audit["userEmail"])
+        assertEquals(serverTs, audit["timestamp"])
+        val details = audit["details"] as String
+        assert(details.contains("24853086"))
+        assert(details.contains("854"))
+        assert(details.contains("854-H"))
+        assert(details.contains("856-Z"))
+
+        val spravceWriteRole = com.example.data.firebase.PortalUserRoleInfo.fromMap(
+            mapOf(
+                "role" to "spravce",
+                "prava" to mapOf("kategorie_cipu" to "write")
+            )
+        )
+        assertEquals(true, spravceWriteRole.canChangeCategory)
+        assertEquals(true, spravceWriteRole.canManageDoorAccess)
+
+        val spravceReadOnlyRole = com.example.data.firebase.PortalUserRoleInfo.fromMap(
+            mapOf(
+                "role" to "spravce",
+                "prava" to mapOf("kategorie_cipu" to "read", "aktivace_cipu" to "none")
+            )
+        )
+        assertEquals(false, spravceReadOnlyRole.canChangeCategory)
+        assertEquals(false, spravceReadOnlyRole.canActivateChip)
+        assertEquals(false, spravceReadOnlyRole.canManageDoorAccess)
+
+        val adminOnlyRole = com.example.data.firebase.PortalUserRoleInfo.fromMap(
+            mapOf("role" to "admin")
+        )
+        assertEquals(true, adminOnlyRole.canManageDoorAccess)
+    }
+
+    @Test
+    fun `ChipSyncStatus parses missing, valid, and unknown values and CipDocument reads last_synced_at and sync_error`() {
+        assertEquals(com.example.data.firebase.ChipSyncStatus.SYNCED, com.example.data.firebase.ChipSyncStatus.fromRaw(null))
+        assertEquals(com.example.data.firebase.ChipSyncStatus.SYNCED, com.example.data.firebase.ChipSyncStatus.fromRaw(""))
+        assertEquals(com.example.data.firebase.ChipSyncStatus.SYNCED, com.example.data.firebase.ChipSyncStatus.fromRaw("synced"))
+        assertEquals(com.example.data.firebase.ChipSyncStatus.DIRTY, com.example.data.firebase.ChipSyncStatus.fromRaw("dirty"))
+        assertEquals(com.example.data.firebase.ChipSyncStatus.PENDING, com.example.data.firebase.ChipSyncStatus.fromRaw("pending"))
+        assertEquals(com.example.data.firebase.ChipSyncStatus.ERROR, com.example.data.firebase.ChipSyncStatus.fromRaw("error"))
+        assertEquals(com.example.data.firebase.ChipSyncStatus.SYNCED, com.example.data.firebase.ChipSyncStatus.fromRaw("unknown"))
+
+        val syncTs = com.google.firebase.Timestamp(1767225600L, 0)
+        val cipWithTs = CipDocument.fromMap(
+            docId = "24853086",
+            data = mapOf(
+                "kartaCislo" to "24853086",
+                "sync_status" to "error",
+                "last_synced_at" to syncTs,
+                "sync_error" to "X".repeat(1200)
+            )
+        )
+        assertEquals(com.example.data.firebase.ChipSyncStatus.ERROR, cipWithTs.resolvedSyncStatus)
+        assertEquals(syncTs, cipWithTs.lastSyncedAt)
+        assert(cipWithTs.formattedLastSyncedAt.isNotBlank())
+        assertEquals(1000, cipWithTs.cleanSyncError.length)
+
+        val cipWithIso = CipDocument.fromMap(
+            docId = "24853087",
+            data = mapOf(
+                "kartaCislo" to "24853087",
+                "sync_status" to "pending",
+                "last_synced_at" to "2026-12-19T14:30:00Z"
+            )
+        )
+        assertEquals(com.example.data.firebase.ChipSyncStatus.PENDING, cipWithIso.resolvedSyncStatus)
+        assertNull(cipWithIso.lastSyncedAt)
+        assertEquals("2026-12-19T14:30:00Z", cipWithIso.formattedLastSyncedAt)
+
+        val cipMissingSync = CipDocument.fromMap(
+            docId = "24853088",
+            data = mapOf("kartaCislo" to "24853088")
+        )
+        assertNull(cipMissingSync.syncStatus)
+        assertEquals(com.example.data.firebase.ChipSyncStatus.SYNCED, cipMissingSync.resolvedSyncStatus)
+        assertEquals("", cipMissingSync.formattedLastSyncedAt)
+    }
+
+    @Test
+    fun `access-changing updates set sync_status dirty and clear sync_error without touching last_synced_at or revision updates`() {
+        val cip = CipDocument(
+            kartaCislo = "24853086",
+            systemId = 10L,
+            bytId = "854-BYT-1",
+            cp = "854",
+            puvodniOznaceni = "BYT 1",
+            kategorie = "byt",
+            aktivni = true
+        )
+
+        // New / merged chip with markDirty = true includes required fields + dirty, never last_synced_at
+        val fullDirty = cip.toFullMap(markDirty = true)
+        assertEquals("dirty", fullDirty["sync_status"])
+        assertEquals("", fullDirty["sync_error"])
+        assertEquals(false, fullDirty.containsKey("last_synced_at"))
+
+        // Deactivate, activate, category change, and door access all mark dirty + clear sync_error
+        val deactivate = com.example.data.firebase.buildDeactivateChipUpdates()
+        assertEquals("dirty", deactivate["sync_status"])
+        assertEquals("", deactivate["sync_error"])
+        assertEquals(false, deactivate.containsKey("last_synced_at"))
+
+        val activate = com.example.data.firebase.buildActivateChipUpdates("deaktivován", null, "854-BYT-1")
+        assertEquals("dirty", activate["sync_status"])
+        assertEquals("", activate["sync_error"])
+        assertEquals(false, activate.containsKey("last_synced_at"))
+
+        val category = com.example.data.firebase.buildChangeChipCategoryUpdates(cip, CipKategorie.REZERVA)
+        assertEquals("dirty", category["sync_status"])
+        assertEquals("", category["sync_error"])
+        assertEquals(false, category.containsKey("last_synced_at"))
+
+        val doors = com.example.data.firebase.buildUpdateChipAllowedDoorsUpdates(listOf("854-hlavni"))
+        assertEquals("dirty", doors["sync_status"])
+        assertEquals("", doors["sync_error"])
+        assertEquals(false, doors.containsKey("last_synced_at"))
+
+        // Pure revision operations MUST NOT touch sync_status, sync_error, last_synced_at, or platnostOd
+        val verifyRev = com.example.data.firebase.buildVerifyChipRevisionUpdates("Správce", "OK")
+        assertEquals(false, verifyRev.containsKey("sync_status"))
+        assertEquals(false, verifyRev.containsKey("sync_error"))
+        assertEquals(false, verifyRev.containsKey("last_synced_at"))
+        assertEquals(false, verifyRev.containsKey("platnostOd"))
+
+        val toggleRev = com.example.data.firebase.buildSetChipRevisionRequiredUpdates(true)
+        assertEquals(false, toggleRev.containsKey("sync_status"))
+        assertEquals(false, toggleRev.containsKey("sync_error"))
+        assertEquals(false, toggleRev.containsKey("last_synced_at"))
+        assertEquals(false, toggleRev.containsKey("platnostOd"))
+
+        // Generic partial update helper marks dirty when access-affecting fields (including puvodniOznaceni) change
+        assertEquals(true, com.example.data.firebase.requiresControllerSyncDirty(listOf("bytId")))
+        assertEquals(true, com.example.data.firebase.requiresControllerSyncDirty(listOf("platnostDo")))
+        assertEquals(true, com.example.data.firebase.requiresControllerSyncDirty(listOf("puvodniOznaceni")))
+        assertEquals(false, com.example.data.firebase.requiresControllerSyncDirty(listOf("poznamka", "revizeNutna")))
+
+        val noteOnly = com.example.data.firebase.withControllerSyncDirtyIfNeeded(mapOf("poznamka" to "Pozn."))
+        assertEquals(false, noteOnly.containsKey("sync_status"))
+
+        val validityEdit = com.example.data.firebase.withControllerSyncDirtyIfNeeded(
+            mapOf("platnostDo" to "2027-12-31", "last_synced_at" to "should-be-removed")
+        )
+        assertEquals("dirty", validityEdit["sync_status"])
+        assertEquals("", validityEdit["sync_error"])
+        assertEquals(false, validityEdit.containsKey("last_synced_at"))
+    }
+
+    @Test
+    fun `formatChipDesignation enforces exact BDS Portal rules for active, deactivated, assigned, and unassigned chips`() {
+        val ob1 = ObyvatelDocument(bytId = "854-BYT-1", cp = "854", prostor = "Byt 1")
+        assertEquals(
+            "deaktivován",
+            com.example.data.firebase.formatChipDesignation(
+                aktivni = false,
+                bytId = "854-BYT-1",
+                cp = "854",
+                systemId = 520L,
+                obyvatel = ob1,
+                rawLabel = "BYT 1 - 854"
+            )
+        )
+        assertEquals(
+            "BYT 1 - 854",
+            com.example.data.firebase.formatChipDesignation(
+                aktivni = true,
+                bytId = "854-BYT-1",
+                cp = "854",
+                obyvatel = ob1
+            )
+        )
+        // Does not duplicate trailing - <cp>
+        assertEquals(
+            "BYT 1 - 854",
+            com.example.data.firebase.formatChipDesignation(
+                aktivni = true,
+                bytId = "854-BYT-1",
+                cp = "854",
+                obyvatel = null,
+                rawLabel = "BYT 1 - 854"
+            )
+        )
+        // Never appends UNI or empty cp
+        assertEquals(
+            "BYT 1",
+            com.example.data.firebase.formatChipDesignation(
+                aktivni = true,
+                bytId = "UNI-BYT-1",
+                cp = "UNI",
+                obyvatel = null,
+                rawLabel = "Byt 1"
+            )
+        )
+        assertEquals(
+            "BYT 1",
+            com.example.data.firebase.formatChipDesignation(
+                aktivni = true,
+                bytId = "854-BYT-1",
+                cp = "",
+                obyvatel = null,
+                rawLabel = "Byt 1"
+            )
+        )
+        // Active unassigned preserves custom text or falls back to systemId
+        assertEquals(
+            "SERVIS",
+            com.example.data.firebase.formatChipDesignation(
+                aktivni = true,
+                bytId = null,
+                cp = "UNI",
+                systemId = 520L,
+                rawLabel = "SERVIS"
+            )
+        )
+        assertEquals(
+            "520",
+            com.example.data.firebase.formatChipDesignation(
+                aktivni = true,
+                bytId = null,
+                cp = "854",
+                systemId = 520L,
+                rawLabel = "deaktivován"
+            )
+        )
+    }
+
+    @Test
+    fun `localTodayIsoDate formats local timezone date instead of UTC`() {
+        val instant = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", java.util.Locale.US).apply {
+            timeZone = java.util.TimeZone.getTimeZone("UTC")
+        }.parse("2026-12-19T23:30:00Z")!!
+
+        assertEquals(
+            "2026-12-19",
+            com.example.data.firebase.localTodayIsoDate(instant, java.util.TimeZone.getTimeZone("UTC"))
+        )
+        assertEquals(
+            "2026-12-20",
+            com.example.data.firebase.localTodayIsoDate(instant, java.util.TimeZone.getTimeZone("Europe/Prague"))
+        )
+    }
+
+    @Test
+    fun `saving zero doors auto-deactivates chip and activation with zero doors throws while deactivated null doors resolve empty`() {
+        val autoDeact = com.example.data.firebase.buildUpdateChipAllowedDoorsUpdates(
+            selectedDoorIds = emptyList(),
+            activateChip = false,
+            todayIso = "2026-12-20"
+        )
+        assertEquals(emptyList<String>(), autoDeact["povoleneDvere"])
+        assertEquals(false, autoDeact["aktivni"])
+        assertEquals("deaktivován", autoDeact["puvodniOznaceni"])
+        assertEquals("2026-12-20", autoDeact["platnostOd"])
+        assertEquals("dirty", autoDeact["sync_status"])
+        assertEquals("", autoDeact["sync_error"])
+        assertEquals(false, autoDeact.containsKey("bytId"))
+        assertEquals(false, autoDeact.containsKey("cp"))
+        assertEquals(false, autoDeact.containsKey("platnostDo"))
+
+        var threw = false
+        try {
+            com.example.data.firebase.buildUpdateChipAllowedDoorsUpdates(
+                selectedDoorIds = emptyList(),
+                cip = CipDocument(kartaCislo = "24853086", cp = "854", bytId = "854-BYT-1"),
+                activateChip = true
+            )
+        } catch (_: IllegalArgumentException) {
+            threw = true
+        }
+        assertEquals(true, threw)
+
+        val config = com.example.data.firebase.PristupoveDvereConfig.defaultConfig()
+        val deactivatedNullDoors = CipDocument(
+            kartaCislo = "200",
+            cp = "854",
+            kategorie = "byt",
+            aktivni = false,
+            povoleneDvere = null
+        )
+        val summary = config.resolveChipDoorAccess(deactivatedNullDoors)
+        assertEquals(emptyList<String>(), summary.effectiveDoorIds)
+        assertEquals(false, summary.isDefaultDerived)
+
+        // Activating via door dialog writes povoleneDvere, aktivni = true, formatted puvodniOznaceni, platnostOd, dirty
+        val ob = ObyvatelDocument(bytId = "854-BYT-1", cp = "854", prostor = "Byt 1")
+        val activateWithDoors = com.example.data.firebase.buildUpdateChipAllowedDoorsUpdates(
+            selectedDoorIds = listOf("854-hlavni", "854-zadni"),
+            cip = deactivatedNullDoors.copy(bytId = "854-BYT-1"),
+            obyvatel = ob,
+            activateChip = true,
+            todayIso = "2026-12-20"
+        )
+        assertEquals(listOf("854-hlavni", "854-zadni"), activateWithDoors["povoleneDvere"])
+        assertEquals(true, activateWithDoors["aktivni"])
+        assertEquals("BYT 1 - 854", activateWithDoors["puvodniOznaceni"])
+        assertEquals("2026-12-20", activateWithDoors["platnostOd"])
+        assertEquals("dirty", activateWithDoors["sync_status"])
+        assertEquals("", activateWithDoors["sync_error"])
+    }
 }
-
-

@@ -41,6 +41,12 @@ enum class ChipStatusFilter(val labelCs: String) {
     SERVICE_RESERVE("Servis / Rezerva")
 }
 
+sealed interface ChipDoorFilter {
+    data object AllDoors : ChipDoorFilter
+    data object ExtendedAccessOnly : ChipDoorFilter
+    data class SpecificDoor(val doorId: String) : ChipDoorFilter
+}
+
 data class ScanPopupState(
     val calculation: NfcCalculationResult?,
     val queriedId: String,
@@ -189,6 +195,7 @@ data class MainUiState(
     val databaseViewMode: DatabaseViewMode = DatabaseViewMode.RESIDENTS,
     val cpFilter: String = "Vše",
     val chipStatusFilter: ChipStatusFilter = ChipStatusFilter.ALL,
+    val chipDoorFilter: ChipDoorFilter = ChipDoorFilter.AllDoors,
     val filteredCipy: List<CipDocument> = emptyList(),
     val filteredObyvatele: List<ObyvatelDocument> = emptyList(),
     val searchQuery: String = "",
@@ -216,5 +223,16 @@ data class MainUiState(
             val regRole = firebasePortal.myRegistration?.role?.trim()?.lowercase().orEmpty()
             if (regRole == "admin" || regRole == "spravce" || regRole == "správce") return true
             return firebasePortal.canUse(AppServiceFeature.DATABASE_EDIT)
+        }
+
+    val canManageDoorAccess: Boolean
+        get() {
+            if (!firebasePortal.isSignedIn) return false
+            if (firebasePortal.isAdmin) return true
+            if (portalDb.portalUserRole?.canManageDoorAccess == true) return true
+            val regRole = firebasePortal.myRegistration?.role?.trim()?.lowercase().orEmpty()
+            if (regRole == "admin") return true
+            return firebasePortal.canUse(AppServiceFeature.DATABASE_EDIT) &&
+                (regRole == "spravce" || regRole == "správce")
         }
 }

@@ -8,11 +8,14 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -21,6 +24,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Apartment
@@ -29,6 +33,7 @@ import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.CloudUpload
+import androidx.compose.material.icons.filled.DoorFront
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.Lock
@@ -36,16 +41,20 @@ import androidx.compose.material.icons.filled.Nfc
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -63,6 +72,8 @@ import com.example.data.firebase.AppServiceFeature
 import com.example.data.firebase.CipDocument
 import com.example.data.firebase.ObyvatelDocument
 import com.example.data.firebase.PortalConnectionStatus
+import com.example.data.firebase.PristupoveDvereConfig
+import com.example.ui.ChipDoorFilter
 import com.example.ui.ChipStatusFilter
 import com.example.ui.DatabaseViewMode
 import com.example.ui.MainUiState
@@ -72,6 +83,7 @@ import com.example.ui.components.BdsIceBluePanel
 import com.example.ui.components.BdsOutlinedActionButton
 import com.example.ui.components.BdsPrimaryButton
 import com.example.ui.components.BdsSegmentedControl
+import com.example.ui.components.ChipSyncStatusBadge
 import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.AmberWarningBg
 import com.example.ui.theme.BdsExcelGreen
@@ -91,6 +103,7 @@ fun DatabaseScreen(
     onViewModeChange: (DatabaseViewMode) -> Unit,
     onCpFilterChange: (String) -> Unit,
     onChipStatusFilterChange: (ChipStatusFilter) -> Unit,
+    onChipDoorFilterChange: (ChipDoorFilter) -> Unit,
     onImportExcelClick: () -> Unit,
     onOpenManualLookup: () -> Unit,
     onAddChipClick: () -> Unit,
@@ -105,6 +118,7 @@ fun DatabaseScreen(
     modifier: Modifier = Modifier
 ) {
     var showExportMenu by remember { mutableStateOf(false) }
+    var showDoorFilterDialog by remember { mutableStateOf(false) }
     val portal = uiState.firebasePortal
     val portalDb = uiState.portalDb
     val canImport = portal.canUse(AppServiceFeature.EXCEL_IMPORT)
@@ -493,6 +507,49 @@ fun DatabaseScreen(
                             )
                         }
                     }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        val doorFilter = uiState.chipDoorFilter
+                        val selectedDoorObj = (doorFilter as? ChipDoorFilter.SpecificDoor)
+                            ?.let { portalDb.pristupoveDvereConfig.dvereById[it.doorId] }
+                        FilterChip(
+                            selected = doorFilter is ChipDoorFilter.AllDoors,
+                            onClick = { onChipDoorFilterChange(ChipDoorFilter.AllDoors) },
+                            label = { Text("Všechny dveře") },
+                            modifier = Modifier.testTag("door_filter_all")
+                        )
+                        FilterChip(
+                            selected = doorFilter is ChipDoorFilter.ExtendedAccessOnly,
+                            onClick = { onChipDoorFilterChange(ChipDoorFilter.ExtendedAccessOnly) },
+                            label = { Text("Rozšířený přístup (jiný vchod)") },
+                            modifier = Modifier.testTag("door_filter_extended")
+                        )
+                        FilterChip(
+                            selected = doorFilter is ChipDoorFilter.SpecificDoor,
+                            onClick = { showDoorFilterDialog = true },
+                            label = {
+                                Text(
+                                    if (doorFilter is ChipDoorFilter.SpecificDoor) {
+                                        "Dveře: ${selectedDoorObj?.displayShort ?: doorFilter.doorId}"
+                                    } else {
+                                        "Konkrétní dveře…"
+                                    }
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Filled.DoorFront,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            },
+                            modifier = Modifier.testTag("door_filter_specific")
+                        )
+                    }
                 }
             }
         }
@@ -562,6 +619,7 @@ fun DatabaseScreen(
                     CipDatabaseRow(
                         cip = cip,
                         linkedResident = linkedResident,
+                        doorConfig = portalDb.pristupoveDvereConfig,
                         hasPendingWrites = portalDb.pendingChipIds.contains(cip.kartaCislo),
                         onClick = { onChipClick(cip) },
                         modifier = Modifier.widthIn(max = 680.dp)
@@ -569,6 +627,94 @@ fun DatabaseScreen(
                 }
             }
         }
+    }
+
+    if (showDoorFilterDialog) {
+        val controllerGroups = remember(portalDb.pristupoveDvereConfig) {
+            portalDb.pristupoveDvereConfig.groupedDoorsByController()
+        }
+        val currentSpecificId = (uiState.chipDoorFilter as? ChipDoorFilter.SpecificDoor)?.doorId
+        AlertDialog(
+            onDismissRequest = { showDoorFilterDialog = false },
+            title = {
+                Text(
+                    text = "Filtrovat podle dveří",
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 420.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    controllerGroups.forEach { (controller, doors) ->
+                        if (doors.isEmpty()) return@forEach
+                        Text(
+                            text = controller.nazev,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = BdsNavy,
+                            modifier = Modifier.padding(top = 6.dp)
+                        )
+                        doors.forEach { door ->
+                            val isSelected = currentSpecificId == door.id
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .clickable {
+                                        onChipDoorFilterChange(ChipDoorFilter.SpecificDoor(door.id))
+                                        showDoorFilterDialog = false
+                                    }
+                                    .padding(vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                RadioButton(
+                                    selected = isSelected,
+                                    onClick = {
+                                        onChipDoorFilterChange(ChipDoorFilter.SpecificDoor(door.id))
+                                        showDoorFilterDialog = false
+                                    }
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = door.nazev,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                                    )
+                                    Text(
+                                        text = door.displayShort,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onChipDoorFilterChange(ChipDoorFilter.AllDoors)
+                        showDoorFilterDialog = false
+                    }
+                ) {
+                    Text("Všechny dveře")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDoorFilterDialog = false }) {
+                    Text("Zavřít")
+                }
+            }
+        )
     }
 }
 
@@ -723,14 +869,19 @@ private fun ObyvatelDatabaseRow(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CipDatabaseRow(
     cip: CipDocument,
     linkedResident: ObyvatelDocument?,
+    doorConfig: PristupoveDvereConfig,
     hasPendingWrites: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val doorAccess = remember(cip.kartaCislo, cip.povoleneDvere, cip.cp, cip.kategorie, doorConfig) {
+        doorConfig.resolveChipDoorAccess(cip)
+    }
     val statusBg = if (cip.aktivni) EmeraldSuccessBg else CoralErrorBg
     val statusFg = if (cip.aktivni) EmeraldSuccess else CoralError
     val titleText = when {
@@ -808,67 +959,126 @@ private fun CipDatabaseRow(
             }
 
             val revStatus = cip.revisionStatus
-            if (hasPendingWrites || revStatus != com.example.data.firebase.CipRevisionStatus.NO_REVISION || cip.poznamka.isNotBlank()) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = when {
+                        doorAccess.hasExtendedAccess -> AmberWarningBg
+                        doorAccess.effectiveDoorIds.isEmpty() -> CoralErrorBg
+                        else -> BdsIceBlueBg
+                    },
+                    border = BorderStroke(
+                        1.dp,
+                        when {
+                            doorAccess.hasExtendedAccess -> AmberWarning.copy(alpha = 0.55f)
+                            doorAccess.effectiveDoorIds.isEmpty() -> CoralError.copy(alpha = 0.4f)
+                            else -> BdsIceBlueBorder
+                        }
+                    )
                 ) {
-                    if (hasPendingWrites) {
-                        Surface(
-                            shape = RoundedCornerShape(6.dp),
-                            color = BdsIceBlueBg,
-                            border = BorderStroke(1.dp, BdsNavy.copy(alpha = 0.35f))
-                        ) {
-                            Text(
-                                text = "Čeká na odeslání do cloudu",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = BdsNavy,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                            )
-                        }
-                    }
-                    when (revStatus) {
-                        com.example.data.firebase.CipRevisionStatus.PENDING_REVISION -> {
-                            Surface(
-                                shape = RoundedCornerShape(6.dp),
-                                color = AmberWarningBg
-                            ) {
-                                Text(
-                                    text = "Čeká na revizi",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    color = AmberWarning,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                )
-                            }
-                        }
-                        com.example.data.firebase.CipRevisionStatus.VERIFIED -> {
-                            Surface(
-                                shape = RoundedCornerShape(6.dp),
-                                color = EmeraldSuccessBg
-                            ) {
-                                Text(
-                                    text = "Ověřeno",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    color = EmeraldSuccess,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                )
-                            }
-                        }
-                        com.example.data.firebase.CipRevisionStatus.NO_REVISION -> Unit
-                    }
-                    if (cip.poznamka.isNotBlank()) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.DoorFront,
+                            contentDescription = null,
+                            tint = when {
+                                doorAccess.hasExtendedAccess -> AmberWarning
+                                doorAccess.effectiveDoorIds.isEmpty() -> CoralError
+                                else -> BdsNavy
+                            },
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
                         Text(
-                            text = cip.poznamka,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            text = doorAccess.compactLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = when {
+                                doorAccess.hasExtendedAccess -> AmberWarning
+                                doorAccess.effectiveDoorIds.isEmpty() -> CoralError
+                                else -> BdsNavy
+                            },
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
+                }
+                if (doorAccess.hasExtendedAccess && doorAccess.extendedBadgeLabel != null) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = AmberWarningBg,
+                        border = BorderStroke(1.dp, AmberWarning.copy(alpha = 0.55f))
+                    ) {
+                        Text(
+                            text = "Rozšířený přístup (${doorAccess.extendedBadgeLabel})",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = AmberWarning,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+                if (hasPendingWrites) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = BdsIceBlueBg,
+                        border = BorderStroke(1.dp, BdsNavy.copy(alpha = 0.35f))
+                    ) {
+                        Text(
+                            text = "Čeká na odeslání do cloudu",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = BdsNavy,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+                when (revStatus) {
+                    com.example.data.firebase.CipRevisionStatus.PENDING_REVISION -> {
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = AmberWarningBg
+                        ) {
+                            Text(
+                                text = "Čeká na revizi",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = AmberWarning,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                    com.example.data.firebase.CipRevisionStatus.VERIFIED -> {
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = EmeraldSuccessBg
+                        ) {
+                            Text(
+                                text = "Ověřeno",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = EmeraldSuccess,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                    com.example.data.firebase.CipRevisionStatus.NO_REVISION -> Unit
+                }
+                ChipSyncStatusBadge(status = cip.resolvedSyncStatus)
+                if (cip.poznamka.isNotBlank()) {
+                    Text(
+                        text = cip.poznamka,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
         }

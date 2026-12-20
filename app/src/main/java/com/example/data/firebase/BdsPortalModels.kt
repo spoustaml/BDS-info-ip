@@ -83,6 +83,46 @@ enum class CipRevisionStatus(val labelCs: String) {
     NO_REVISION("Bez revize")
 }
 
+enum class ChipSyncStatus(val rawValue: String, val labelCs: String) {
+    SYNCED("synced", "Synchronizováno"),
+    DIRTY("dirty", "Změněno – nenahráno do kontrolérů"),
+    PENDING("pending", "Odesláno do fronty – čeká na lokální PC"),
+    ERROR("error", "Chyba synchronizace");
+
+    companion object {
+        fun fromRaw(raw: String?): ChipSyncStatus {
+            val clean = raw?.trim().orEmpty()
+            if (clean.isEmpty()) return SYNCED
+            return entries.firstOrNull { it.rawValue.equals(clean, ignoreCase = true) } ?: SYNCED
+        }
+    }
+}
+
+const val CONTROLLER_SYNC_DIRTY_NOTICE =
+    "Uloženo ve Firebase. Změna se do kontrolérů nahraje až po potvrzení ve webovém BDS portálu."
+
+val CONTROLLER_ACCESS_FIELDS = setOf(
+    "bytId",
+    "cp",
+    "puvodniOznaceni",
+    "aktivni",
+    "kategorie",
+    "platnostOd",
+    "platnostDo",
+    "povoleneDvere",
+    "systemId"
+)
+
+/**
+ * Formats the current local date (never UTC) as `"YYYY-MM-DD"` for `platnostOd`.
+ */
+fun localTodayIsoDate(
+    date: java.util.Date = java.util.Date(),
+    timeZone: java.util.TimeZone = java.util.TimeZone.getDefault()
+): String = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
+    this.timeZone = timeZone
+}.format(date)
+
 @Keep
 @IgnoreExtraProperties
 data class CipDocument(
@@ -101,6 +141,11 @@ data class CipDocument(
     val reviziProvedl: String = "",
     val revizeZdroj: String = "",
     val revizePoznamka: String = "",
+    val povoleneDvere: List<String>? = null,
+    val syncStatus: String? = null,
+    val lastSyncedAt: Timestamp? = null,
+    val lastSyncedAtIso: String? = null,
+    val syncError: String? = null,
     val updatedAt: Timestamp? = null
 ) {
     val resolvedKategorie: CipKategorie
@@ -113,33 +158,91 @@ data class CipDocument(
             else -> CipRevisionStatus.NO_REVISION
         }
 
-    fun toFullMap(): Map<String, Any?> = mapOf(
-        "kartaCislo" to kartaCislo,
-        "systemId" to systemId,
-        "bytId" to bytId?.takeIf { it.isNotBlank() },
-        "cp" to cp,
-        "puvodniOznaceni" to puvodniOznaceni,
-        "kategorie" to kategorie,
-        "aktivni" to aktivni,
-        "platnostOd" to platnostOd,
-        "platnostDo" to platnostDo,
-        "poznamka" to poznamka,
-        "revizeNutna" to revizeNutna,
-        "updatedAt" to FieldValue.serverTimestamp()
-    )
+    val resolvedSyncStatus: ChipSyncStatus
+        get() = ChipSyncStatus.fromRaw(syncStatus)
+
+    val cleanSyncError: String
+        get() = syncError?.trim()?.take(MAX_SYNC_ERROR_LENGTH).orEmpty()
+
+    val formattedLastSyncedAt: String
+        get() {
+            val ts = lastSyncedAt
+            if (ts != null) {
+                return SimpleDateFormat("d. M. yyyy HH:mm", Locale.forLanguageTag("cs-CZ"))
+                    .format(ts.toDate())
+            }
+            return lastSyncedAtIso?.trim().orEmpty()
+        }
+
+    /**
+     * Builds the create/merge payload for `cipy/{kartaCislo}`.
+     * Never writes `last_synced_at` (read-only for mobile app; managed by admin/PC agent).
+     */
+    fun toFullMap(markDirty: Boolean = false): Map<String, Any?> {
+        val map = linkedMapOf<String, Any?>(
+            "kartaCislo" to kartaCislo,
+            "systemId" to systemId,
+            "bytId" to bytId?.takeIf { it.isNotBlank() },
+            "cp" to cp,
+            "puvodniOznaceni" to puvodniOznaceni,
+            "kategorie" to kategorie,
+            "aktivni" to aktivni,
+            "platnostOd" to platnostOd,
+            "platnostDo" to platnostDo,
+            "poznamka" to poznamka,
+            "revizeNutna" to revizeNutna,
+            "updatedAt" to FieldValue.serverTimestamp()
+        )
+        if (povoleneDvere != null) {
+            map["povoleneDvere"] = povoleneDvere.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(MAX_ALLOWED_DOORS)
+        }
+        if (markDirty) {
+            map["sync_status"] = ChipSyncStatus.DIRTY.rawValue
+            map["sync_error"] = ""
+        }
+        return map
+    }
 
     companion object {
+        const val MAX_ALLOWED_DOORS = 50
+        const val MAX_SYNC_ERROR_LENGTH = 1000
+
         fun fromMap(
             docId: String,
             data: Map<String, Any?>,
             estimatedPosledniRevize: Timestamp? = null,
-            estimatedUpdatedAt: Timestamp? = null
+            estimatedUpdatedAt: Timestamp? = null,
+            estimatedLastSyncedAt: Timestamp? = null
         ): CipDocument {
             val rawId = coerceFirestoreString(data["kartaCislo"]).ifEmpty { docId.trim() }
             val normalizedId = normalizeKartaCislo(rawId).ifEmpty { rawId }
             val rawBytId = coerceFirestoreString(data["bytId"]).takeIf { it.isNotEmpty() }
             val rawKat = coerceFirestoreString(data["kategorie"]).lowercase()
                 .ifEmpty { if (rawBytId != null) CipKategorie.BYT.rawValue else CipKategorie.REZERVA.rawValue }
+            // Distinguish absent/null field (derive defaults) from explicit empty list [] (no doors allowed)
+            val parsedPovoleneDvere: List<String>? = if (!data.containsKey("povoleneDvere") || data["povoleneDvere"] == null) {
+                null
+            } else {
+                when (val rawDoors = data["povoleneDvere"]) {
+                    is List<*> -> rawDoors.mapNotNull { item ->
+                        coerceFirestoreString(item).takeIf { it.isNotEmpty() }
+                    }.distinct().take(MAX_ALLOWED_DOORS)
+                    else -> null
+                }
+            }
+            val parsedSyncStatus = if (!data.containsKey("sync_status") || data["sync_status"] == null) {
+                null
+            } else {
+                coerceFirestoreString(data["sync_status"]).takeIf { it.isNotEmpty() }
+            }
+            val rawLastSynced = data["last_synced_at"]
+            val parsedLastSyncedTs = (rawLastSynced as? Timestamp) ?: estimatedLastSyncedAt
+            val parsedLastSyncedIso = (rawLastSynced as? String)?.trim()?.takeIf { it.isNotEmpty() }
+            val parsedSyncError = if (!data.containsKey("sync_error") || data["sync_error"] == null) {
+                null
+            } else {
+                coerceFirestoreString(data["sync_error"]).take(MAX_SYNC_ERROR_LENGTH)
+            }
             return CipDocument(
                 kartaCislo = normalizedId,
                 systemId = coerceFirestoreLong(data["systemId"], 0L),
@@ -156,6 +259,11 @@ data class CipDocument(
                 reviziProvedl = coerceFirestoreString(data["reviziProvedl"]),
                 revizeZdroj = coerceFirestoreString(data["revizeZdroj"]),
                 revizePoznamka = coerceFirestoreString(data["revizePoznamka"]),
+                povoleneDvere = parsedPovoleneDvere,
+                syncStatus = parsedSyncStatus,
+                lastSyncedAt = parsedLastSyncedTs,
+                lastSyncedAtIso = parsedLastSyncedIso,
+                syncError = parsedSyncError,
                 updatedAt = (data["updatedAt"] as? Timestamp) ?: estimatedUpdatedAt
             )
         }
@@ -163,13 +271,25 @@ data class CipDocument(
         fun fromSnapshot(doc: DocumentSnapshot): CipDocument? {
             if (!doc.exists()) return null
             val data = doc.data ?: return null
-            val revTs = doc.getTimestamp("posledniRevize", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-            val updTs = doc.getTimestamp("updatedAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            val revTs = runCatching {
+                doc.getTimestamp("posledniRevize", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            }.getOrNull()
+            val updTs = runCatching {
+                doc.getTimestamp("updatedAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            }.getOrNull()
+            val lastSyncTs = if (data["last_synced_at"] is Timestamp) {
+                runCatching {
+                    doc.getTimestamp("last_synced_at", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                }.getOrNull()
+            } else {
+                null
+            }
             return fromMap(
                 docId = doc.id,
                 data = data,
                 estimatedPosledniRevize = revTs,
-                estimatedUpdatedAt = updTs
+                estimatedUpdatedAt = updTs,
+                estimatedLastSyncedAt = lastSyncTs
             )
         }
     }
@@ -226,6 +346,118 @@ fun buildChipRevisionAuditLogMap(
     )
 }
 
+const val DOOR_ACCESS_AUDIT_ACTION = "Změna přístupů ke dveřím čipu"
+
+/**
+ * Returns true if modifying any of the given field names alters chip access rights in
+ * VARNET AC800NT2 / iCCard3000.mdb controllers and therefore requires `sync_status = "dirty"`.
+ * Pure revision fields and descriptive notes/labels return false.
+ */
+fun requiresControllerSyncDirty(changedKeys: Collection<String>): Boolean =
+    changedKeys.any { it in CONTROLLER_ACCESS_FIELDS }
+
+/**
+ * Adds `sync_status = "dirty"` and `sync_error = ""` if any access-affecting field changed.
+ * Never modifies `last_synced_at`.
+ */
+fun withControllerSyncDirtyIfNeeded(changes: Map<String, Any?>): Map<String, Any?> {
+    if (!requiresControllerSyncDirty(changes.keys)) return changes
+    return LinkedHashMap<String, Any?>(changes.size + 2).apply {
+        putAll(changes)
+        put("sync_status", ChipSyncStatus.DIRTY.rawValue)
+        put("sync_error", "")
+        remove("last_synced_at")
+    }
+}
+
+/**
+ * Builds the exact Firestore `update()` payload for modifying a chip's allowed doors.
+ * - If `selectedDoorIds` is empty (0 doors), automatically deactivates the chip (`aktivni = false`,
+ *   `povoleneDvere = []`, `puvodniOznaceni = "deaktivován"`).
+ * - Always updates `platnostOd` to local `"YYYY-MM-DD"`, `sync_status = "dirty"`, `sync_error = ""`,
+ *   and `updatedAt`. Never modifies `kartaCislo`, `bytId`, `cp`, `kategorie`, `platnostDo`, or
+ *   `last_synced_at`.
+ */
+fun buildUpdateChipAllowedDoorsUpdates(
+    selectedDoorIds: List<String>,
+    cip: CipDocument? = null,
+    obyvatel: ObyvatelDocument? = null,
+    activateChip: Boolean = false,
+    todayIso: String = localTodayIsoDate()
+): Map<String, Any?> {
+    val cleanIds = selectedDoorIds
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .distinct()
+        .take(CipDocument.MAX_ALLOWED_DOORS)
+    if (cleanIds.isEmpty()) {
+        require(!activateChip) { "Aktivní čip musí mít povoleny alespoň jedny dveře." }
+        return linkedMapOf(
+            "povoleneDvere" to emptyList<String>(),
+            "aktivni" to false,
+            "puvodniOznaceni" to CHIP_DESIGNATION_DEACTIVATED,
+            "platnostOd" to todayIso,
+            "sync_status" to ChipSyncStatus.DIRTY.rawValue,
+            "sync_error" to "",
+            "updatedAt" to FieldValue.serverTimestamp()
+        )
+    }
+    val payload = linkedMapOf<String, Any?>(
+        "povoleneDvere" to cleanIds,
+        "platnostOd" to todayIso,
+        "sync_status" to ChipSyncStatus.DIRTY.rawValue,
+        "sync_error" to "",
+        "updatedAt" to FieldValue.serverTimestamp()
+    )
+    if (activateChip && cip != null) {
+        payload["aktivni"] = true
+        payload["puvodniOznaceni"] = formatChipDesignation(
+            aktivni = true,
+            bytId = cip.bytId,
+            cp = cip.cp,
+            systemId = cip.systemId,
+            obyvatel = obyvatel,
+            rawLabel = cip.puvodniOznaceni
+        )
+    }
+    return payload
+}
+
+/**
+ * Builds a BDS Portál compatible audit log entry for `audit_logs` after door access change.
+ */
+fun buildDoorAccessAuditLogMap(
+    cip: CipDocument,
+    selectedDoorIds: List<String>,
+    config: PristupoveDvereConfig,
+    performedBy: String,
+    performedByEmail: String = ""
+): Map<String, Any?> {
+    val cleanIds = selectedDoorIds
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .distinct()
+        .take(CipDocument.MAX_ALLOWED_DOORS)
+    val doorLabels = if (cleanIds.isEmpty()) {
+        "žádné dveře"
+    } else {
+        cleanIds.joinToString(", ") { id ->
+            val d = config.dvereById[id]
+            d?.zkratka?.ifBlank { d.nazev } ?: id
+        }
+    }
+    val cleanUser = performedBy.trim().ifEmpty { performedByEmail.trim() }.ifEmpty { "Správce" }.take(200)
+    val details = "Čip: ${cip.kartaCislo} · Domovský vchod: ${cip.cp} · Dveře: $doorLabels"
+    return linkedMapOf(
+        "action" to DOOR_ACCESS_AUDIT_ACTION,
+        "target" to cip.kartaCislo,
+        "user" to cleanUser,
+        "userEmail" to performedByEmail.trim().take(200),
+        "details" to details.take(500),
+        "timestamp" to FieldValue.serverTimestamp()
+    )
+}
+
 const val CHIP_DESIGNATION_DEACTIVATED = "deaktivován"
 
 fun isDeactivatedDesignation(designation: String): Boolean {
@@ -233,39 +465,116 @@ fun isDeactivatedDesignation(designation: String): Boolean {
     return normalized == "deaktivován" || normalized == "deaktivovan"
 }
 
-fun resolveApartmentDesignation(obyvatel: ObyvatelDocument?, bytId: String?): String {
-    val prostor = obyvatel?.prostor?.trim().orEmpty()
-    if (prostor.isNotEmpty()) {
-        return prostor.uppercase(Locale.getDefault())
-    }
-    val rawBytId = bytId?.trim().orEmpty()
-    if (rawBytId.isNotEmpty()) {
-        val afterCp = if ('-' in rawBytId) rawBytId.substringAfter('-') else rawBytId
-        val cleaned = afterCp.replace('-', ' ').trim()
-        if (cleaned.isNotEmpty()) {
-            return cleaned.uppercase(Locale.getDefault())
+/**
+ * Formats `puvodniOznaceni` (which drives `f_ConsumerName` in VARNET controllers / MDB):
+ * - Deactivated (`aktivni == false`) -> always `"deaktivován"`.
+ * - Active assigned to a unit (`bytId` non-blank) -> `"<UNIT> - <CP>"` (e.g. `"BYT 1 - 854"`),
+ *   never duplicating trailing `- <cp>` and never appending `"UNI"` or blank `cp`.
+ * - Active unassigned (`bytId` null/blank) -> keeps non-deactivated custom text (e.g. `"SERVIS"`),
+ *   otherwise `systemId` as text (e.g. `"520"`).
+ */
+fun formatChipDesignation(
+    aktivni: Boolean,
+    bytId: String?,
+    cp: String,
+    systemId: Long = 0L,
+    obyvatel: ObyvatelDocument? = null,
+    rawLabel: String = ""
+): String {
+    if (!aktivni) return CHIP_DESIGNATION_DEACTIVATED
+
+    val cleanBytId = bytId?.trim().orEmpty()
+    val cleanCp = cp.trim()
+    val cleanRaw = rawLabel.trim()
+
+    if (cleanBytId.isNotEmpty()) {
+        val baseFromResident = obyvatel?.prostor?.trim()?.takeIf { it.isNotEmpty() }
+        val baseFromRaw = cleanRaw.takeIf { it.isNotEmpty() && !isDeactivatedDesignation(it) }
+        val baseFromBytId = run {
+            val afterCp = if ('-' in cleanBytId) cleanBytId.substringAfter('-') else cleanBytId
+            afterCp.replace('-', ' ').trim().takeIf { it.isNotEmpty() }
+        }
+        val baseRaw = baseFromResident ?: baseFromRaw ?: baseFromBytId ?: ""
+        val upperBase = baseRaw.uppercase(Locale.getDefault()).trim()
+        if (upperBase.isEmpty()) return ""
+        if (cleanCp.isEmpty() || cleanCp.equals("UNI", ignoreCase = true)) {
+            return upperBase
+        }
+        val cpUpper = cleanCp.uppercase(Locale.getDefault())
+        val alreadyEndsWithCp = Regex("""\s*-\s*${Regex.escape(cpUpper)}$""").containsMatchIn(upperBase)
+        return if (alreadyEndsWithCp) {
+            val withoutSuffix = upperBase.replace(Regex("""\s*-\s*${Regex.escape(cpUpper)}$"""), "").trim()
+            if (withoutSuffix.isNotEmpty()) "$withoutSuffix - $cpUpper" else cpUpper
+        } else {
+            "$upperBase - $cpUpper"
         }
     }
-    return ""
+
+    if (cleanRaw.isNotEmpty() && !isDeactivatedDesignation(cleanRaw)) {
+        return cleanRaw
+    }
+    return if (systemId > 0L) systemId.toString() else ""
 }
 
-fun buildDeactivateChipUpdates(): Map<String, Any?> = mapOf(
+fun resolveApartmentDesignation(
+    obyvatel: ObyvatelDocument?,
+    bytId: String?,
+    cp: String = ""
+): String = formatChipDesignation(
+    aktivni = true,
+    bytId = bytId,
+    cp = cp.ifBlank { obyvatel?.cp.orEmpty() },
+    obyvatel = obyvatel
+)
+
+fun buildDeactivateChipUpdates(
+    todayIso: String = localTodayIsoDate()
+): Map<String, Any?> = linkedMapOf(
     "aktivni" to false,
+    "povoleneDvere" to emptyList<String>(),
     "puvodniOznaceni" to CHIP_DESIGNATION_DEACTIVATED,
+    "platnostOd" to todayIso,
+    "sync_status" to ChipSyncStatus.DIRTY.rawValue,
+    "sync_error" to "",
     "updatedAt" to FieldValue.serverTimestamp()
 )
 
 fun buildActivateChipUpdates(
     currentDesignation: String,
     obyvatel: ObyvatelDocument?,
-    bytId: String?
+    bytId: String?,
+    cp: String = "",
+    systemId: Long = 0L,
+    selectedDoorIds: List<String>? = null,
+    todayIso: String = localTodayIsoDate()
 ): Map<String, Any?> {
+    val cleanDoors = selectedDoorIds
+        ?.map { it.trim() }
+        ?.filter { it.isNotEmpty() }
+        ?.distinct()
+        ?.take(CipDocument.MAX_ALLOWED_DOORS)
+    if (cleanDoors != null) {
+        require(cleanDoors.isNotEmpty()) { "Aktivní čip musí mít povoleny alespoň jedny dveře." }
+    }
+    val resolvedCp = cp.trim().ifEmpty { obyvatel?.cp.orEmpty().trim() }
+    val resolvedDesignation = formatChipDesignation(
+        aktivni = true,
+        bytId = bytId,
+        cp = resolvedCp,
+        systemId = systemId,
+        obyvatel = obyvatel,
+        rawLabel = currentDesignation
+    )
     val changes = linkedMapOf<String, Any?>(
         "aktivni" to true,
+        "puvodniOznaceni" to resolvedDesignation,
+        "platnostOd" to todayIso,
+        "sync_status" to ChipSyncStatus.DIRTY.rawValue,
+        "sync_error" to "",
         "updatedAt" to FieldValue.serverTimestamp()
     )
-    if (isDeactivatedDesignation(currentDesignation)) {
-        changes["puvodniOznaceni"] = resolveApartmentDesignation(obyvatel, bytId)
+    if (cleanDoors != null) {
+        changes["povoleneDvere"] = cleanDoors
     }
     return changes
 }
@@ -276,7 +585,9 @@ fun buildChangeChipCategoryUpdates(
     selectedObyvatel: ObyvatelDocument? = null,
     customCp: String? = null,
     customDesignation: String? = null,
-    customAktivni: Boolean? = null
+    customAktivni: Boolean? = null,
+    defaultDoorIds: List<String>? = null,
+    todayIso: String = localTodayIsoDate()
 ): Map<String, Any?> {
     val resolvedBytId: String?
     val resolvedCp: String
@@ -288,13 +599,19 @@ fun buildChangeChipCategoryUpdates(
             resolvedBytId = null
             resolvedCp = customCp?.trim()?.takeIf { it.isNotEmpty() } ?: cip.cp.ifBlank { "UNI" }
             resolvedAktivni = false
-            resolvedDesignation = if (cip.systemId > 0L) cip.systemId.toString() else ""
+            resolvedDesignation = CHIP_DESIGNATION_DEACTIVATED
         }
         CipKategorie.SERVIS -> {
             resolvedBytId = null
             resolvedCp = "UNI"
             resolvedAktivni = true
-            resolvedDesignation = customDesignation?.trim().orEmpty()
+            resolvedDesignation = formatChipDesignation(
+                aktivni = true,
+                bytId = null,
+                cp = "UNI",
+                systemId = cip.systemId,
+                rawLabel = customDesignation?.trim().orEmpty()
+            )
         }
         CipKategorie.BYT, CipKategorie.NEBYT -> {
             val ob = requireNotNull(selectedObyvatel) {
@@ -304,25 +621,50 @@ fun buildChangeChipCategoryUpdates(
                 ?: throw IllegalArgumentException("Vybraný záznam v kolekci obyvatele nemá platné bytId.")
             resolvedCp = ob.cp.trim().ifEmpty { "UNI" }
             resolvedAktivni = true
-            resolvedDesignation = customDesignation?.trim()?.takeIf { it.isNotEmpty() }
-                ?: resolveApartmentDesignation(ob, resolvedBytId)
+            resolvedDesignation = formatChipDesignation(
+                aktivni = true,
+                bytId = resolvedBytId,
+                cp = resolvedCp,
+                systemId = cip.systemId,
+                obyvatel = ob,
+                rawLabel = customDesignation?.trim().orEmpty()
+            )
         }
         CipKategorie.OSTATNI -> {
             resolvedBytId = null
             resolvedCp = customCp?.trim()?.takeIf { it.isNotEmpty() } ?: cip.cp.ifBlank { "UNI" }
             resolvedAktivni = customAktivni ?: cip.aktivni
-            resolvedDesignation = customDesignation?.trim().orEmpty()
+            resolvedDesignation = formatChipDesignation(
+                aktivni = resolvedAktivni,
+                bytId = null,
+                cp = resolvedCp,
+                systemId = cip.systemId,
+                rawLabel = customDesignation?.trim().orEmpty()
+            )
         }
     }
 
-    return linkedMapOf<String, Any?>(
+    val payload = linkedMapOf<String, Any?>(
         "kategorie" to targetKategorie.rawValue,
         "bytId" to resolvedBytId,
         "cp" to resolvedCp,
         "aktivni" to resolvedAktivni,
         "puvodniOznaceni" to resolvedDesignation,
+        "platnostOd" to todayIso,
+        "sync_status" to ChipSyncStatus.DIRTY.rawValue,
+        "sync_error" to "",
         "updatedAt" to FieldValue.serverTimestamp()
     )
+    if (!resolvedAktivni) {
+        payload["povoleneDvere"] = emptyList<String>()
+    } else if (cip.povoleneDvere.isNullOrEmpty() && !defaultDoorIds.isNullOrEmpty()) {
+        payload["povoleneDvere"] = defaultDoorIds
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .take(CipDocument.MAX_ALLOWED_DOORS)
+    }
+    return payload
 }
 
 @Keep
@@ -1209,6 +1551,313 @@ data class RevizeCipuCampaignDocument(
     }
 }
 
+@Keep
+@IgnoreExtraProperties
+data class PristupovyKontroler(
+    val id: String = "",
+    val nazev: String = "",
+    val cp: String = "",
+    val poznamka: String? = null
+) {
+    companion object {
+        fun fromMap(data: Map<String, Any?>): PristupovyKontroler? {
+            val id = coerceFirestoreString(data["id"])
+            if (id.isEmpty()) return null
+            val cp = coerceFirestoreString(data["cp"])
+            val nazev = coerceFirestoreString(data["nazev"]).ifEmpty {
+                if (cp.isNotEmpty()) "Kontrolér č.p. $cp" else id
+            }
+            val poznamka = coerceFirestoreString(data["poznamka"]).takeIf { it.isNotEmpty() }
+            return PristupovyKontroler(
+                id = id,
+                nazev = nazev,
+                cp = cp,
+                poznamka = poznamka
+            )
+        }
+    }
+}
+
+@Keep
+@IgnoreExtraProperties
+data class PristupoveDvere(
+    val id: String = "",
+    val kontrolerId: String = "",
+    val cp: String = "",
+    val nazev: String = "",
+    val zkratka: String = "",
+    val poradi: Int = 0,
+    val aktivni: Boolean = true
+) {
+    val displayShort: String
+        get() = zkratka.ifBlank { nazev.ifBlank { id } }
+
+    companion object {
+        fun fromMap(data: Map<String, Any?>, fallbackOrder: Int = 0): PristupoveDvere? {
+            val id = coerceFirestoreString(data["id"])
+            if (id.isEmpty()) return null
+            val cp = coerceFirestoreString(data["cp"])
+            val kontrolerId = coerceFirestoreString(data["kontrolerId"]).ifEmpty {
+                if (cp.isNotEmpty()) "ctrl-$cp" else ""
+            }
+            val nazev = coerceFirestoreString(data["nazev"]).ifEmpty { id }
+            val zkratka = coerceFirestoreString(data["zkratka"]).ifEmpty { nazev }
+            val poradi = coerceFirestoreIntOrNull(data["poradi"]) ?: fallbackOrder
+            val aktivni = if (data.containsKey("aktivni")) {
+                coerceFirestoreBoolean(data["aktivni"], default = true)
+            } else {
+                true
+            }
+            return PristupoveDvere(
+                id = id,
+                kontrolerId = kontrolerId,
+                cp = cp,
+                nazev = nazev,
+                zkratka = zkratka,
+                poradi = poradi,
+                aktivni = aktivni
+            )
+        }
+    }
+}
+
+data class ChipDoorAccessSummary(
+    val effectiveDoorIds: List<String>,
+    val effectiveDoors: List<PristupoveDvere>,
+    val unknownDoorIds: List<String>,
+    val isDefaultDerived: Boolean,
+    val isServiceOrUni: Boolean,
+    val opensAllActiveDoors: Boolean,
+    val extraCps: List<String>,
+    val compactLabel: String,
+    val extendedBadgeLabel: String?
+) {
+    val hasExtendedAccess: Boolean
+        get() = extraCps.isNotEmpty()
+}
+
+@Keep
+@IgnoreExtraProperties
+data class PristupoveDvereConfig(
+    val kontrolery: List<PristupovyKontroler> = emptyList(),
+    val dvere: List<PristupoveDvere> = emptyList(),
+    val updatedAtText: String = "",
+    val updatedBy: String = "",
+    val isLoadedFromFirestore: Boolean = false
+) {
+    val dvereById: Map<String, PristupoveDvere>
+        get() = dvere.associateBy { it.id }
+
+    val activeDoors: List<PristupoveDvere>
+        get() = dvere.filter { it.aktivni }.sortedBy { it.poradi }
+
+    fun doorsForController(kontrolerId: String): List<PristupoveDvere> =
+        dvere.filter { it.kontrolerId == kontrolerId }.sortedBy { it.poradi }
+
+    fun activeDoorIdsForCp(cp: String): List<String> =
+        activeDoors.filter { it.cp.equals(cp.trim(), ignoreCase = true) }.map { it.id }
+
+    fun isServiceOrUniChip(cip: CipDocument): Boolean =
+        cip.kategorie.equals(CipKategorie.SERVIS.rawValue, ignoreCase = true) ||
+            cip.cp.equals("UNI", ignoreCase = true)
+
+    fun resolveDefaultDoorIds(cp: String, kategorie: String): List<String> {
+        val isServiceOrUni = kategorie.equals(CipKategorie.SERVIS.rawValue, ignoreCase = true) ||
+            cp.equals("UNI", ignoreCase = true)
+        return if (isServiceOrUni) {
+            activeDoors.map { it.id }.take(CipDocument.MAX_ALLOWED_DOORS)
+        } else {
+            activeDoorIdsForCp(cp).take(CipDocument.MAX_ALLOWED_DOORS)
+        }
+    }
+
+    /**
+     * Resolves a chip's effective door access strictly according to BDS Portál rules:
+     * - If deactivated (`aktivni == false`) and `povoleneDvere` is null/empty -> no doors allowed (`[]`).
+     * - If `povoleneDvere == null` (active): derive defaults (servis/UNI -> all active doors; else active doors for `cip.cp`).
+     * - If `povoleneDvere == []`: explicitly no doors allowed.
+     * - Extended access: non-servis/non-UNI chip opening at least one door with `dvere.cp != cip.cp`.
+     */
+    fun resolveChipDoorAccess(cip: CipDocument): ChipDoorAccessSummary {
+        val allActive = activeDoors
+        val doorsMap = dvereById
+        val isServiceOrUni = isServiceOrUniChip(cip)
+        val isDefaultDerived = cip.povoleneDvere == null && cip.aktivni
+
+        val effectiveIds = when {
+            !cip.aktivni && cip.povoleneDvere == null -> emptyList()
+            isDefaultDerived -> resolveDefaultDoorIds(cip.cp, cip.kategorie)
+            else -> cip.povoleneDvere.orEmpty()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+        }
+
+        val resolvedDoors = effectiveIds
+            .mapNotNull { doorsMap[it] }
+            .sortedBy { it.poradi }
+        val unknownIds = effectiveIds.filter { !doorsMap.containsKey(it) }
+        val effectiveIdSet = effectiveIds.toSet()
+
+        val opensAllActive = allActive.isNotEmpty() && allActive.all { it.id in effectiveIdSet }
+
+        val extraCps = if (isServiceOrUni) {
+            emptyList()
+        } else {
+            val homeCp = cip.cp.trim()
+            resolvedDoors
+                .map { it.cp.trim() }
+                .filter { it.isNotEmpty() && !it.equals(homeCp, ignoreCase = true) }
+                .distinct()
+        }
+
+        val compactLabel = when {
+            effectiveIds.isEmpty() -> "Žádné dveře"
+            opensAllActive -> "Všechny dveře"
+            else -> (resolvedDoors.map { it.displayShort } + unknownIds).joinToString(", ")
+        }
+
+        val extendedBadge = if (extraCps.isNotEmpty()) {
+            "+ č.p. ${extraCps.joinToString(", ")}"
+        } else {
+            null
+        }
+
+        return ChipDoorAccessSummary(
+            effectiveDoorIds = effectiveIds,
+            effectiveDoors = resolvedDoors,
+            unknownDoorIds = unknownIds,
+            isDefaultDerived = isDefaultDerived,
+            isServiceOrUni = isServiceOrUni,
+            opensAllActiveDoors = opensAllActive,
+            extraCps = extraCps,
+            compactLabel = compactLabel,
+            extendedBadgeLabel = extendedBadge
+        )
+    }
+
+    /**
+     * Groups all configured doors by controller, plus an optional trailing fallback group
+     * if any door references a controller ID missing from `kontrolery`.
+     */
+    fun groupedDoorsByController(): List<Pair<PristupovyKontroler, List<PristupoveDvere>>> {
+        val knownControllerIds = kontrolery.map { it.id }.toSet()
+        val mainGroups = kontrolery.map { ctrl ->
+            ctrl to dvere.filter { it.kontrolerId == ctrl.id }.sortedBy { it.poradi }
+        }
+        val orphanDoors = dvere.filter { it.kontrolerId !in knownControllerIds }.sortedBy { it.poradi }
+        return if (orphanDoors.isEmpty()) {
+            mainGroups
+        } else {
+            mainGroups + (
+                PristupovyKontroler(
+                    id = "_ostatni",
+                    nazev = "Ostatní dveře",
+                    cp = orphanDoors.firstOrNull()?.cp.orEmpty()
+                ) to orphanDoors
+                )
+        }
+    }
+
+    companion object {
+        const val MAX_CONTROLLERS = 30
+        const val MAX_DOORS = 100
+        val DEFAULT_ENTRANCE_CPS = listOf("854", "855", "856", "857", "858")
+
+        fun defaultConfig(): PristupoveDvereConfig {
+            val controllers = DEFAULT_ENTRANCE_CPS.map { cp ->
+                PristupovyKontroler(
+                    id = "ctrl-$cp",
+                    nazev = "Kontrolér č.p. $cp",
+                    cp = cp,
+                    poznamka = null
+                )
+            }
+            val doors = DEFAULT_ENTRANCE_CPS.flatMapIndexed { index, cp ->
+                listOf(
+                    PristupoveDvere(
+                        id = "$cp-hlavni",
+                        kontrolerId = "ctrl-$cp",
+                        cp = cp,
+                        nazev = "Hlavní vchod $cp",
+                        zkratka = "$cp-H",
+                        poradi = index * 2 + 1,
+                        aktivni = true
+                    ),
+                    PristupoveDvere(
+                        id = "$cp-zadni",
+                        kontrolerId = "ctrl-$cp",
+                        cp = cp,
+                        nazev = "Zadní vchod $cp",
+                        zkratka = "$cp-Z",
+                        poradi = index * 2 + 2,
+                        aktivni = true
+                    )
+                )
+            }
+            return PristupoveDvereConfig(
+                kontrolery = controllers,
+                dvere = doors,
+                isLoadedFromFirestore = false
+            )
+        }
+
+        fun fromMap(data: Map<String, Any?>): PristupoveDvereConfig {
+            val rawControllers = data["kontrolery"] as? Iterable<*>
+            val parsedControllers = rawControllers
+                ?.mapNotNull { item ->
+                    val map = item as? Map<*, *> ?: return@mapNotNull null
+                    val stringMap = map.entries.associate { (k, v) -> k.toString() to v }
+                    PristupovyKontroler.fromMap(stringMap)
+                }
+                ?.distinctBy { it.id }
+                ?.take(MAX_CONTROLLERS)
+                .orEmpty()
+
+            val rawDoors = data["dvere"] as? Iterable<*>
+            val parsedDoors = rawDoors
+                ?.mapIndexedNotNull { idx, item ->
+                    val map = item as? Map<*, *> ?: return@mapIndexedNotNull null
+                    val stringMap = map.entries.associate { (k, v) -> k.toString() to v }
+                    PristupoveDvere.fromMap(stringMap, fallbackOrder = idx + 1)
+                }
+                ?.distinctBy { it.id }
+                ?.sortedBy { it.poradi }
+                ?.take(MAX_DOORS)
+                .orEmpty()
+
+            if (parsedControllers.isEmpty() && parsedDoors.isEmpty()) {
+                return defaultConfig()
+            }
+
+            val defaults = defaultConfig()
+            return PristupoveDvereConfig(
+                kontrolery = parsedControllers.ifEmpty { defaults.kontrolery },
+                dvere = parsedDoors.ifEmpty { defaults.dvere },
+                updatedAtText = coerceFirestoreString(data["updatedAt"]),
+                updatedBy = coerceFirestoreString(data["updatedBy"]),
+                isLoadedFromFirestore = true
+            )
+        }
+
+        fun fromSnapshot(doc: DocumentSnapshot): PristupoveDvereConfig {
+            if (!doc.exists()) return defaultConfig()
+            val data = doc.data ?: return defaultConfig()
+            return fromMap(data)
+        }
+    }
+}
+
+internal fun coerceFirestoreWritePermission(value: Any?): Boolean = when (value) {
+    is Boolean -> value
+    is Number -> value.toInt() != 0
+    is String -> when (value.trim().lowercase(Locale.ROOT)) {
+        "write", "read_write", "readwrite", "rw", "edit", "true", "1", "ano", "yes" -> true
+        else -> false
+    }
+    else -> false
+}
+
 /**
  * Optional role & fine-grained permission document read from the shared BDS Portál database (`users/{uid}`).
  */
@@ -1225,8 +1874,20 @@ data class PortalUserRoleInfo(
             return norm == "admin" || norm == "spravce" || norm == "správce"
         }
 
+    val isManagerRole: Boolean
+        get() {
+            val norm = role.trim().lowercase(Locale.ROOT)
+            return norm == "spravce" || norm == "správce"
+        }
+
+    val isAdminRole: Boolean
+        get() = role.trim().lowercase(Locale.ROOT) == "admin"
+
     val canVerifyChipRevision: Boolean
         get() = isAdminOrManager || canActivateChip || canChangeCategory
+
+    val canManageDoorAccess: Boolean
+        get() = isAdminRole || (isManagerRole && (canActivateChip || canChangeCategory)) || canActivateChip || canChangeCategory
 
     companion object {
         fun fromMap(data: Map<String, Any?>): PortalUserRoleInfo {
@@ -1236,10 +1897,10 @@ data class PortalUserRoleInfo(
             val prava = (data["prava"] as? Map<*, *>)
                 ?: (data["permissions"] as? Map<*, *>)
                 ?: emptyMap<Any?, Any?>()
-            val canActivate = coerceFirestoreBoolean(prava["aktivace_cipu"], default = false) ||
-                coerceFirestoreBoolean(data["aktivace_cipu"], default = false)
-            val canCategory = coerceFirestoreBoolean(prava["kategorie_cipu"], default = false) ||
-                coerceFirestoreBoolean(data["kategorie_cipu"], default = false)
+            val canActivate = coerceFirestoreWritePermission(prava["aktivace_cipu"]) ||
+                coerceFirestoreWritePermission(data["aktivace_cipu"])
+            val canCategory = coerceFirestoreWritePermission(prava["kategorie_cipu"]) ||
+                coerceFirestoreWritePermission(data["kategorie_cipu"])
             return PortalUserRoleInfo(
                 role = roleStr,
                 canActivateChip = canActivate,
@@ -1286,7 +1947,8 @@ data class PortalDatabaseUiState(
     val handoverTemplate: PredavaciFormularTemplate = PredavaciFormularTemplate(),
     val latestVersionInfo: InfocipVerzeDocument? = null,
     val revisionCampaign: RevizeCipuCampaignDocument? = null,
-    val portalUserRole: PortalUserRoleInfo? = null
+    val portalUserRole: PortalUserRoleInfo? = null,
+    val pristupoveDvereConfig: PristupoveDvereConfig = PristupoveDvereConfig.defaultConfig()
 ) {
     val isOfflineMode: Boolean
         get() = isDeviceOffline || isFromCache

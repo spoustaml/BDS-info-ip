@@ -33,15 +33,21 @@ import com.example.data.firebase.PortalDatabaseUiState
 import com.example.data.firebase.PortalUserRoleInfo
 import com.example.data.firebase.PredavaciFormularTemplate
 import com.example.data.firebase.PredavaciProtokolRecord
+import com.example.data.firebase.PristupoveDvereConfig
 import com.example.data.firebase.RevizeCipuCampaignDocument
 import com.example.data.firebase.ServiceAccessResolver
 import com.example.data.firebase.ServicePermissions
 import com.example.data.firebase.UserAccountStatus
 import com.example.data.firebase.UserRegistrationRecord
+import com.example.data.firebase.CONTROLLER_SYNC_DIRTY_NOTICE
 import com.example.data.firebase.buildActivateChipUpdates
 import com.example.data.firebase.buildChangeChipCategoryUpdates
 import com.example.data.firebase.buildDeactivateChipUpdates
+import com.example.data.firebase.formatChipDesignation
+import com.example.data.firebase.localTodayIsoDate
 import com.example.data.firebase.normalizeKartaCislo
+import com.example.data.firebase.requiresControllerSyncDirty
+import com.example.data.firebase.withControllerSyncDirtyIfNeeded
 import com.example.data.local.AppDatabase
 import com.example.data.local.ChipEntity
 import com.example.data.local.ChipField
@@ -126,6 +132,7 @@ class MainViewModel(
     private val databaseViewModeFlow = MutableStateFlow(DatabaseViewMode.RESIDENTS)
     private val cpFilterFlow = MutableStateFlow("Vše")
     private val chipStatusFilterFlow = MutableStateFlow(ChipStatusFilter.ALL)
+    private val chipDoorFilterFlow = MutableStateFlow<ChipDoorFilter>(ChipDoorFilter.AllDoors)
     private val historyFilterFlow = MutableStateFlow(HistoryFilter.ALL)
 
     private data class ActiveScanMeta(
@@ -465,6 +472,27 @@ class MainViewModel(
                 initialValue = null
             )
 
+    private val portalPristupoveDvereStream: StateFlow<PristupoveDvereConfig> =
+        combine(firebaseUserFlow, portalReconnectNonce) { user, nonce -> user to nonce }
+            .flatMapLatest { (user, _) ->
+                if (user == null || user.uid.isBlank()) {
+                    flowOf(PristupoveDvereConfig.defaultConfig())
+                } else {
+                    portalRepository.observePristupoveDvere()
+                        .catch { error ->
+                            val fsErr = unwrapFirestoreException(error)
+                            if (fsErr == null && error is CancellationException) throw error
+                            Log.w(TAG, "Chyba odběru konfigurace dveří (nastaveni/pristupove_dvere)", fsErr ?: error)
+                            emit(PristupoveDvereConfig.defaultConfig())
+                        }
+                }
+            }
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.Eagerly,
+                initialValue = PristupoveDvereConfig.defaultConfig()
+            )
+
     private val latestRemoteVersionFlow: Flow<InfocipVerzeDocument?> = combine(
         portalVersionStream,
         remoteVersionFlow
@@ -478,7 +506,8 @@ class MainViewModel(
         val queuedPending: Boolean,
         val latestVersionInfo: InfocipVerzeDocument?,
         val revisionCampaign: RevizeCipuCampaignDocument?,
-        val portalUserRole: PortalUserRoleInfo?
+        val portalUserRole: PortalUserRoleInfo?,
+        val pristupoveDvereConfig: PristupoveDvereConfig
     )
 
     private val portalSyncMetadataFlow = combine(
@@ -487,7 +516,8 @@ class MainViewModel(
         queuedWritePendingFlow,
         latestRemoteVersionFlow,
         portalRevisionCampaignStream,
-        portalUserRoleStream
+        portalUserRoleStream,
+        portalPristupoveDvereStream
     ) { values ->
         val isOnline = values[0] as Boolean
         val protokolyPending = values[1] as Boolean
@@ -495,13 +525,15 @@ class MainViewModel(
         val latestVersion = values[3] as InfocipVerzeDocument?
         val revisionCampaign = values[4] as RevizeCipuCampaignDocument?
         val portalUserRole = values[5] as PortalUserRoleInfo?
+        val pristupoveDvereConfig = values[6] as PristupoveDvereConfig
         PortalSyncMetadata(
             isOnline = isOnline,
             protokolyPending = protokolyPending,
             queuedPending = queuedPending,
             latestVersionInfo = latestVersion,
             revisionCampaign = revisionCampaign,
-            portalUserRole = portalUserRole
+            portalUserRole = portalUserRole,
+            pristupoveDvereConfig = pristupoveDvereConfig
         )
     }
 
@@ -558,7 +590,8 @@ class MainViewModel(
             handoverTemplate = handoverTemplate,
             latestVersionInfo = syncMeta.latestVersionInfo,
             revisionCampaign = syncMeta.revisionCampaign,
-            portalUserRole = syncMeta.portalUserRole
+            portalUserRole = syncMeta.portalUserRole,
+            pristupoveDvereConfig = syncMeta.pristupoveDvereConfig
         )
     }.stateIn(
         scope = viewModelScope,
@@ -775,9 +808,17 @@ class MainViewModel(
         databaseViewModeFlow,
         cpFilterFlow,
         chipStatusFilterFlow,
+        chipDoorFilterFlow,
         historyFilterFlow
-    ) { searchQuery, viewMode, cpFilter, chipStatusFilter, historyFilter ->
-        FilterControlsSnapshot(searchQuery, viewMode, cpFilter, chipStatusFilter, historyFilter)
+    ) { values ->
+        FilterControlsSnapshot(
+            searchQuery = values[0] as String,
+            viewMode = values[1] as DatabaseViewMode,
+            cpFilter = values[2] as String,
+            chipStatusFilter = values[3] as ChipStatusFilter,
+            chipDoorFilter = values[4] as ChipDoorFilter,
+            historyFilter = values[5] as HistoryFilter
+        )
     }
 
     private val handoverDialogsFlow = combine(
@@ -861,6 +902,13 @@ class MainViewModel(
                     cip.kategorie.equals(CipKategorie.REZERVA.rawValue, ignoreCase = true) ||
                     cip.kategorie.equals(CipKategorie.OSTATNI.rawValue, ignoreCase = true)
             }
+            val matchesDoor = when (val doorFilter = filters.chipDoorFilter) {
+                ChipDoorFilter.AllDoors -> true
+                ChipDoorFilter.ExtendedAccessOnly ->
+                    portalDb.pristupoveDvereConfig.resolveChipDoorAccess(cip).hasExtendedAccess
+                is ChipDoorFilter.SpecificDoor ->
+                    doorFilter.doorId in portalDb.pristupoveDvereConfig.resolveChipDoorAccess(cip).effectiveDoorIds
+            }
             val linkedResident = cip.bytId?.let { portalDb.obyvateleById[it] }
             val matchesQuery = query.isEmpty() ||
                 cip.kartaCislo.lowercase().contains(query) ||
@@ -872,7 +920,7 @@ class MainViewModel(
                 cip.poznamka.lowercase().contains(query) ||
                 (linkedResident?.uzivatel?.lowercase()?.contains(query) == true) ||
                 (linkedResident?.prostor?.lowercase()?.contains(query) == true)
-            matchesCp && matchesStatus && matchesQuery
+            matchesCp && matchesStatus && matchesDoor && matchesQuery
         }
 
         val filteredHistory = when (filters.historyFilter) {
@@ -913,6 +961,7 @@ class MainViewModel(
             databaseViewMode = filters.viewMode,
             cpFilter = cpFilter,
             chipStatusFilter = filters.chipStatusFilter,
+            chipDoorFilter = filters.chipDoorFilter,
             filteredCipy = filteredCipy,
             filteredObyvatele = filteredObyvatele,
             searchQuery = filters.searchQuery,
@@ -1300,6 +1349,10 @@ class MainViewModel(
 
     fun updateChipStatusFilter(filter: ChipStatusFilter) {
         chipStatusFilterFlow.value = filter
+    }
+
+    fun updateChipDoorFilter(filter: ChipDoorFilter) {
+        chipDoorFilterFlow.value = filter
     }
 
     fun updateHistoryFilter(filter: HistoryFilter) {
@@ -2186,10 +2239,9 @@ class MainViewModel(
         }
     }
 
-    private fun currentDateKey(): String =
-        SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+    private fun currentDateKey(): String = localTodayIsoDate()
 
-    private fun todayIsoDate(): String = currentDateKey()
+    private fun todayIsoDate(): String = localTodayIsoDate()
 
     fun saveOrUpdateCip(
         existingCip: CipDocument?,
@@ -2220,68 +2272,133 @@ class MainViewModel(
         val cleanKat = kategorie.trim().lowercase().ifEmpty {
             if (cleanBytId != null) CipKategorie.BYT.rawValue else CipKategorie.REZERVA.rawValue
         }
+        val todayIso = localTodayIsoDate()
+        val linkedResident = cleanBytId?.let { portalDbStateFlow.value.obyvateleById[it] }
+        val formattedDesignation = formatChipDesignation(
+            aktivni = aktivni,
+            bytId = cleanBytId,
+            cp = cleanCp,
+            systemId = systemId,
+            obyvatel = linkedResident,
+            rawLabel = puvodniOznaceni
+        )
+        val doorConfig = portalDbStateFlow.value.pristupoveDvereConfig
 
         viewModelScope.launch {
             val isOnline = networkMonitor.refresh()
             if (isOnline) isBusyFlow.value = true
+            var markedControllerDirty = false
             val result = try {
                 if (existingCip == null) {
+                    val initialDoors = if (aktivni) {
+                        val defaultDoors = doorConfig.resolveDefaultDoorIds(cleanCp, cleanKat)
+                        if (defaultDoors.isEmpty()) {
+                            _events.emit("Aktivní čip musí mít povoleny alespoň jedny dveře. Pro vchod $cleanCp nejsou nastaveny žádné aktivní dveře.")
+                            return@launch
+                        }
+                        defaultDoors
+                    } else {
+                        emptyList()
+                    }
+                    markedControllerDirty = true
                     val newCip = CipDocument(
                         kartaCislo = cleanId,
                         systemId = systemId,
                         bytId = cleanBytId,
                         cp = cleanCp,
-                        puvodniOznaceni = puvodniOznaceni.trim(),
+                        puvodniOznaceni = formattedDesignation,
                         kategorie = cleanKat,
                         aktivni = aktivni,
-                        platnostOd = platnostOd.trim().ifEmpty { todayIsoDate() },
+                        platnostOd = todayIso,
                         platnostDo = platnostDo.trim(),
                         poznamka = poznamka.trim(),
-                        revizeNutna = revizeNutna
+                        revizeNutna = revizeNutna,
+                        povoleneDvere = initialDoors
                     )
                     portalRepository.upsertCipMerge(newCip, isOnline = isOnline)
                 } else {
                     val changes = linkedMapOf<String, Any?>()
-                    if (existingCip.systemId != systemId) changes["systemId"] = systemId
-                    if (existingCip.bytId != cleanBytId) changes["bytId"] = cleanBytId
-                    if (existingCip.cp != cleanCp) changes["cp"] = cleanCp
-                    if (existingCip.puvodniOznaceni != puvodniOznaceni.trim()) {
-                        changes["puvodniOznaceni"] = puvodniOznaceni.trim()
-                    }
+                    val systemIdChanged = existingCip.systemId != systemId
+                    val bytIdChanged = existingCip.bytId != cleanBytId
+                    val cpChanged = existingCip.cp != cleanCp
+                    val katChanged = !existingCip.kategorie.equals(cleanKat, ignoreCase = true)
+                    val aktivniChanged = existingCip.aktivni != aktivni
+                    val rawLabelChanged = existingCip.puvodniOznaceni != puvodniOznaceni.trim()
+
+                    if (systemIdChanged) changes["systemId"] = systemId
+                    if (bytIdChanged) changes["bytId"] = cleanBytId
+                    if (cpChanged) changes["cp"] = cleanCp
                     val portal = uiState.value.firebasePortal
-                    if (!existingCip.kategorie.equals(cleanKat, ignoreCase = true)) {
+                    if (katChanged) {
                         if (!portal.isSignedIn || !portal.isAdmin) {
                             _events.emit("Změnu kategorie čipu může provést pouze administrátor.")
                             return@launch
                         }
                         changes["kategorie"] = cleanKat
                     }
-                    if (existingCip.aktivni != aktivni) changes["aktivni"] = aktivni
-                    if (existingCip.platnostOd != platnostOd.trim()) {
-                        changes["platnostOd"] = platnostOd.trim()
+                    if (aktivniChanged) changes["aktivni"] = aktivni
+
+                    val accessFieldsChanged = systemIdChanged || bytIdChanged || cpChanged ||
+                        katChanged || aktivniChanged || rawLabelChanged
+                    if (accessFieldsChanged && existingCip.puvodniOznaceni != formattedDesignation) {
+                        changes["puvodniOznaceni"] = formattedDesignation
                     }
-                    if (existingCip.platnostDo != platnostDo.trim()) {
-                        changes["platnostDo"] = platnostDo.trim()
+
+                    if (!aktivni) {
+                        if (aktivniChanged || !existingCip.povoleneDvere.isNullOrEmpty() || existingCip.povoleneDvere == null) {
+                            changes["povoleneDvere"] = emptyList<String>()
+                        }
+                        if (existingCip.puvodniOznaceni != "deaktivován") {
+                            changes["puvodniOznaceni"] = "deaktivován"
+                        }
+                    } else if (aktivniChanged || (accessFieldsChanged && existingCip.povoleneDvere.isNullOrEmpty())) {
+                        val existingDoors = existingCip.povoleneDvere.orEmpty()
+                            .map { it.trim() }
+                            .filter { it.isNotEmpty() }
+                            .distinct()
+                        if (existingDoors.isEmpty()) {
+                            val defaultDoors = doorConfig.resolveDefaultDoorIds(cleanCp, cleanKat)
+                            if (defaultDoors.isEmpty()) {
+                                _events.emit("Aktivní čip musí mít povoleny alespoň jedny dveře. Pro vchod $cleanCp nejsou nastaveny žádné aktivní dveře.")
+                                return@launch
+                            }
+                            changes["povoleneDvere"] = defaultDoors
+                        }
                     }
+
+                    // Keep platnostDo untouched on existing chip updates per BDS Portál rules.
                     if (existingCip.poznamka != poznamka.trim()) changes["poznamka"] = poznamka.trim()
                     if (existingCip.revizeNutna != revizeNutna) changes["revizeNutna"] = revizeNutna
 
                     if (changes.isEmpty()) {
                         Result.success(com.example.data.firebase.FirestoreWriteOutcome.COMMITTED)
                     } else {
-                        portalRepository.updateCipFields(cleanId, changes, isOnline = isOnline)
+                        markedControllerDirty = requiresControllerSyncDirty(changes.keys)
+                        if (markedControllerDirty) {
+                            changes["platnostOd"] = todayIso
+                        }
+                        val payload = withControllerSyncDirtyIfNeeded(changes)
+                        portalRepository.updateCipFields(cleanId, payload, isOnline = isOnline)
                     }
                 }
             } finally {
                 isBusyFlow.value = false
             }
             result.onSuccess { outcome ->
+                val message = when {
+                    markedControllerDirty && outcome.isQueuedOffline ->
+                        "$CONTROLLER_SYNC_DIRTY_NOTICE (Čeká na odeslání po připojení k síti.)"
+                    markedControllerDirty ->
+                        CONTROLLER_SYNC_DIRTY_NOTICE
+                    outcome.isQueuedOffline ->
+                        "Uloženo (čeká na odeslání po připojení k síti)."
+                    else ->
+                        "Čip $cleanId byl uložen do Firestore (cipy)."
+                }
                 if (outcome.isQueuedOffline) {
                     markWriteQueuedOffline()
-                    _events.emit("Uloženo (čeká na odeslání po připojení k síti).")
-                } else {
-                    _events.emit("Čip $cleanId byl uložen do Firestore (cipy).")
                 }
+                _events.emit(message)
             }.onFailure { err ->
                 _events.emit(err.message ?: "Uložení čipu do Firebase se nezdařilo.")
             }
@@ -2301,9 +2418,9 @@ class MainViewModel(
             result.onSuccess { outcome ->
                 if (outcome.isQueuedOffline) {
                     markWriteQueuedOffline()
-                    _events.emit("Čip ${cip.kartaCislo} deaktivován – uloženo (čeká na odeslání po připojení k síti).")
+                    _events.emit("$CONTROLLER_SYNC_DIRTY_NOTICE (Čeká na odeslání po připojení k síti.)")
                 } else {
-                    _events.emit("Čip ${cip.kartaCislo} byl deaktivován.")
+                    _events.emit(CONTROLLER_SYNC_DIRTY_NOTICE)
                 }
             }.onFailure { err ->
                 _events.emit(err.message ?: "Deaktivaci čipu se nepodařilo uložit.")
@@ -2311,13 +2428,31 @@ class MainViewModel(
         }
     }
 
-    fun activateChipWithDesignation(cip: CipDocument, obyvatel: ObyvatelDocument?) {
+    fun activateChipWithDesignation(
+        cip: CipDocument,
+        obyvatel: ObyvatelDocument?,
+        selectedDoorIds: List<String>? = null
+    ) {
         if (!checkServiceAllowed(AppServiceFeature.DATABASE_EDIT)) return
         if (!ensurePortalSignedInForWrite()) return
+        val effectiveDoors = (selectedDoorIds ?: portalDbStateFlow.value.pristupoveDvereConfig.resolveChipDoorAccess(cip).effectiveDoorIds)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .take(CipDocument.MAX_ALLOWED_DOORS)
+        if (effectiveDoors.isEmpty()) {
+            viewModelScope.launch {
+                _events.emit("Aktivní čip musí mít povoleny alespoň jedny dveře.")
+            }
+            return
+        }
         val changes = buildActivateChipUpdates(
             currentDesignation = cip.puvodniOznaceni,
             obyvatel = obyvatel,
-            bytId = cip.bytId
+            bytId = cip.bytId,
+            cp = cip.cp,
+            systemId = cip.systemId,
+            selectedDoorIds = effectiveDoors
         )
         viewModelScope.launch {
             val isOnline = networkMonitor.refresh()
@@ -2329,9 +2464,9 @@ class MainViewModel(
             result.onSuccess { outcome ->
                 if (outcome.isQueuedOffline) {
                     markWriteQueuedOffline()
-                    _events.emit("Čip ${cip.kartaCislo} aktivován – uloženo (čeká na odeslání po připojení k síti).")
+                    _events.emit("$CONTROLLER_SYNC_DIRTY_NOTICE (Čeká na odeslání po připojení k síti.)")
                 } else {
-                    _events.emit("Čip ${cip.kartaCislo} byl aktivován.")
+                    _events.emit(CONTROLLER_SYNC_DIRTY_NOTICE)
                 }
             }.onFailure { err ->
                 _events.emit(err.message ?: "Aktivaci čipu se nepodařilo uložit.")
@@ -2354,6 +2489,15 @@ class MainViewModel(
             }
             return
         }
+        val targetCp = when (targetKategorie) {
+            CipKategorie.SERVIS -> "UNI"
+            CipKategorie.BYT, CipKategorie.NEBYT -> selectedObyvatel?.cp?.trim()?.ifEmpty { "UNI" } ?: cip.cp
+            else -> customCp.trim().ifEmpty { cip.cp.ifBlank { "UNI" } }
+        }
+        val defaultDoorIds = portalDbStateFlow.value.pristupoveDvereConfig.resolveDefaultDoorIds(
+            cp = targetCp,
+            kategorie = targetKategorie.rawValue
+        )
         val changes = try {
             buildChangeChipCategoryUpdates(
                 cip = cip,
@@ -2361,7 +2505,8 @@ class MainViewModel(
                 selectedObyvatel = selectedObyvatel,
                 customCp = customCp,
                 customDesignation = customDesignation,
-                customAktivni = customAktivni
+                customAktivni = customAktivni,
+                defaultDoorIds = defaultDoorIds
             )
         } catch (e: IllegalArgumentException) {
             viewModelScope.launch {
@@ -2380,13 +2525,9 @@ class MainViewModel(
             result.onSuccess { outcome ->
                 if (outcome.isQueuedOffline) {
                     markWriteQueuedOffline()
-                    _events.emit(
-                        "Kategorie čipu ${cip.kartaCislo} změněna na ${targetKategorie.labelCs} – uloženo (čeká na odeslání po připojení k síti)."
-                    )
+                    _events.emit("$CONTROLLER_SYNC_DIRTY_NOTICE (Čeká na odeslání po připojení k síti.)")
                 } else {
-                    _events.emit(
-                        "Kategorie čipu ${cip.kartaCislo} byla změněna na ${targetKategorie.labelCs}."
-                    )
+                    _events.emit(CONTROLLER_SYNC_DIRTY_NOTICE)
                 }
             }.onFailure { err ->
                 _events.emit(err.message ?: "Změnu kategorie čipu se nepodařilo uložit.")
@@ -2508,8 +2649,24 @@ class MainViewModel(
                     true
                 }
                 val poznamkaVal = if (poznamkaCol >= 0) row.getOrElse(poznamkaCol) { "" }.trim() else ""
-                val odVal = if (platnostOdCol >= 0) row.getOrElse(platnostOdCol) { "" }.trim().ifEmpty { today } else today
+                val odVal = today
                 val doVal = if (platnostDoCol >= 0) row.getOrElse(platnostDoCol) { "" }.trim() else ""
+                val linkedRes = bytIdVal?.let { portalDbStateFlow.value.obyvateleById[it] }
+                val effectiveKat = katVal.ifEmpty { CipKategorie.REZERVA.rawValue }
+                val doorConfig = portalDbStateFlow.value.pristupoveDvereConfig
+                val formattedName = formatChipDesignation(
+                    aktivni = aktivniVal,
+                    bytId = bytIdVal,
+                    cp = cpVal,
+                    systemId = 0L,
+                    obyvatel = linkedRes,
+                    rawLabel = rawName
+                )
+                val initialDoors = if (aktivniVal) {
+                    doorConfig.resolveDefaultDoorIds(cpVal, effectiveKat)
+                } else {
+                    emptyList()
+                }
 
                 cipyToMerge.add(
                     CipDocument(
@@ -2517,13 +2674,14 @@ class MainViewModel(
                         systemId = 0L,
                         bytId = bytIdVal,
                         cp = cpVal,
-                        puvodniOznaceni = rawName,
-                        kategorie = katVal.ifEmpty { CipKategorie.REZERVA.rawValue },
+                        puvodniOznaceni = formattedName,
+                        kategorie = effectiveKat,
                         aktivni = aktivniVal,
                         platnostOd = odVal,
                         platnostDo = doVal,
                         poznamka = poznamkaVal,
-                        revizeNutna = false
+                        revizeNutna = false,
+                        povoleneDvere = initialDoors
                     )
                 )
             }
@@ -2535,12 +2693,12 @@ class MainViewModel(
                 isBusyFlow.value = false
             }
             importRes.onSuccess { (count, outcome) ->
-                val skippedMsg = if (skipped > 0) " (přeskočeno neplatných řádků: $skipped)" else ""
+                val skippedMsg = if (skipped > 0) " (přeskočeno: $skipped)" else ""
                 if (outcome.isQueuedOffline) {
                     markWriteQueuedOffline()
-                    _events.emit("Sloučeno $count záznamů$skippedMsg – uloženo (čeká na odeslání po připojení k síti).")
+                    _events.emit("Importováno $count čipů$skippedMsg. $CONTROLLER_SYNC_DIRTY_NOTICE (Čeká na odeslání po připojení k síti.)")
                 } else {
-                    _events.emit("Sloučeno do Firestore (cipy): $count záznamů$skippedMsg.")
+                    _events.emit("Importováno $count čipů$skippedMsg. $CONTROLLER_SYNC_DIRTY_NOTICE")
                 }
             }.onFailure { err ->
                 _events.emit(err.message ?: "Import do Firestore se nezdařil.")
@@ -2729,11 +2887,91 @@ class MainViewModel(
         super.onCleared()
     }
 
+    fun updateChipDoorAccess(
+        cip: CipDocument,
+        selectedDoorIds: List<String>,
+        activateChip: Boolean = false
+    ) {
+        viewModelScope.launch {
+            if (firebaseUserFlow.value == null) {
+                _events.emit("Pro úpravu přístupů ke dveřím se nejprve přihlaste Google účtem.")
+                return@launch
+            }
+            if (!uiState.value.canManageDoorAccess) {
+                _events.emit("Nedostatečná oprávnění pro úpravu přístupů ke dveřím čipu.")
+                return@launch
+            }
+            val cleanedIds = selectedDoorIds
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .take(CipDocument.MAX_ALLOWED_DOORS)
+            if (activateChip && cleanedIds.isEmpty()) {
+                _events.emit("Aktivní čip musí mít povoleny alespoň jedny dveře.")
+                return@launch
+            }
+            val isOnline = networkMonitor.refresh()
+            val performedBy = resolveCurrentReviewerLabel()
+            val performedByEmail = firebaseUserFlow.value?.email.orEmpty()
+            val currentConfig = portalDbStateFlow.value.pristupoveDvereConfig
+            val obyvatel = cip.bytId?.let { portalDbStateFlow.value.obyvateleById[it] }
+
+            val result = portalRepository.updateChipAllowedDoors(
+                kartaCislo = cip.kartaCislo,
+                selectedDoorIds = cleanedIds,
+                cip = cip,
+                obyvatel = obyvatel,
+                activateChip = activateChip,
+                isOnline = isOnline
+            )
+            result.onSuccess { writeOutcome ->
+                val isQueued = writeOutcome.isQueuedOffline || !isOnline
+                if (writeOutcome.isQueuedOffline) {
+                    markWriteQueuedOffline()
+                }
+                val autoDeactivated = cleanedIds.isEmpty() && !activateChip
+                viewModelScope.launch {
+                    portalRepository.addDoorAccessAuditLog(
+                        cip = cip.copy(
+                            povoleneDvere = cleanedIds,
+                            aktivni = if (autoDeactivated) false else if (activateChip) true else cip.aktivni
+                        ),
+                        selectedDoorIds = cleanedIds,
+                        config = currentConfig,
+                        performedBy = performedBy,
+                        performedByEmail = performedByEmail,
+                        isOnline = isOnline
+                    )
+                }
+                val baseMsg = if (autoDeactivated) {
+                    "Čip byl uložen s 0 dveřmi a automaticky deaktivován. $CONTROLLER_SYNC_DIRTY_NOTICE"
+                } else {
+                    CONTROLLER_SYNC_DIRTY_NOTICE
+                }
+                val message = if (isQueued) {
+                    "$baseMsg (Čeká na odeslání po připojení k síti.)"
+                } else {
+                    baseMsg
+                }
+                _events.emit(message)
+            }.onFailure { err ->
+                val raw = err.message.orEmpty()
+                val msg = if (raw.contains("PERMISSION_DENIED", ignoreCase = true)) {
+                    "Nedostatečná oprávnění pro úpravu přístupů ke dveřím čipu (vyžadována role admin nebo správce s právem zápisu)."
+                } else {
+                    "Nepodařilo se uložit přístupy ke dveřím: ${raw.ifBlank { "Neznámá chyba Firestore." }}"
+                }
+                _events.emit(msg)
+            }
+        }
+    }
+
     private data class FilterControlsSnapshot(
         val searchQuery: String,
         val viewMode: DatabaseViewMode,
         val cpFilter: String,
         val chipStatusFilter: ChipStatusFilter,
+        val chipDoorFilter: ChipDoorFilter,
         val historyFilter: HistoryFilter
     )
 

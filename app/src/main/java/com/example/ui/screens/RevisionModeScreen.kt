@@ -330,6 +330,7 @@ fun RevisionModeScreen(
                 } else {
                     RevisionResultHeroCard(
                         entry = last,
+                        doorConfig = uiState.portalDb.pristupoveDvereConfig,
                         canVerify = canVerify,
                         timeFormatter = timeFormatter,
                         dateTimeFormatter = dateTimeFormatter,
@@ -503,6 +504,7 @@ fun RevisionModeScreen(
                 ) { entry ->
                     RevisionSessionRow(
                         entry = entry,
+                        doorConfig = uiState.portalDb.pristupoveDvereConfig,
                         timeFormatter = timeFormatter,
                         onClick = { onInspectChip(entry.kartaCislo) }
                     )
@@ -749,6 +751,7 @@ private fun WaitingForChipCard(
 @Composable
 private fun RevisionResultHeroCard(
     entry: RevisionScanEntry,
+    doorConfig: com.example.data.firebase.PristupoveDvereConfig,
     canVerify: Boolean,
     timeFormatter: SimpleDateFormat,
     dateTimeFormatter: SimpleDateFormat,
@@ -892,6 +895,36 @@ private fun RevisionResultHeroCard(
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
+                        }
+                        val cipObj = entry.cip
+                        if (cipObj != null) {
+                            val doorAccess = remember(cipObj.kartaCislo, cipObj.povoleneDvere, cipObj.cp, cipObj.kategorie, doorConfig) {
+                                doorConfig.resolveChipDoorAccess(cipObj)
+                            }
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = if (doorAccess.hasExtendedAccess) AmberWarningBg else BdsIceBlueBg,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (doorAccess.hasExtendedAccess) AmberWarning.copy(alpha = 0.55f) else BdsIceBlueBorder
+                                )
+                            ) {
+                                Text(
+                                    text = buildString {
+                                        append("Dveře: ${doorAccess.compactLabel}")
+                                        if (doorAccess.hasExtendedAccess && doorAccess.extendedBadgeLabel != null) {
+                                            append(" • Rozšířený přístup (${doorAccess.extendedBadgeLabel})")
+                                        }
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (doorAccess.hasExtendedAccess) AmberWarning else BdsNavy,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(4.dp))
+                            com.example.ui.components.ChipSyncStatusBadge(status = cipObj.resolvedSyncStatus)
                         }
                     }
                 }
@@ -1067,6 +1100,7 @@ private data class ResultPalette(
 @Composable
 private fun RevisionSessionRow(
     entry: RevisionScanEntry,
+    doorConfig: com.example.data.firebase.PristupoveDvereConfig,
     timeFormatter: SimpleDateFormat,
     onClick: () -> Unit
 ) {
@@ -1134,6 +1168,29 @@ private fun RevisionSessionRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+                val rowCip = entry.cip
+                if (rowCip != null) {
+                    val doorAccess = remember(rowCip.kartaCislo, rowCip.povoleneDvere, rowCip.cp, rowCip.kategorie, doorConfig) {
+                        doorConfig.resolveChipDoorAccess(rowCip)
+                    }
+                    Text(
+                        text = buildString {
+                            append("Dveře: ${doorAccess.compactLabel}")
+                            if (doorAccess.hasExtendedAccess && doorAccess.extendedBadgeLabel != null) {
+                                append(" • Rozšířený přístup (${doorAccess.extendedBadgeLabel})")
+                            }
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = if (doorAccess.hasExtendedAccess) FontWeight.Bold else FontWeight.Medium,
+                        color = if (doorAccess.hasExtendedAccess) AmberWarning else BdsNavy,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (rowCip.resolvedSyncStatus != com.example.data.firebase.ChipSyncStatus.SYNCED) {
+                        Spacer(modifier = Modifier.height(2.dp))
+                        com.example.ui.components.ChipSyncStatusBadge(status = rowCip.resolvedSyncStatus)
+                    }
+                }
                 if (entry.outcome == RevisionFeedbackOutcome.VERIFIED &&
                     entry.syncState == RevisionSyncState.QUEUED_OFFLINE
                 ) {
