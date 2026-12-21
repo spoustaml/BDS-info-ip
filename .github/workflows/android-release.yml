@@ -5,6 +5,15 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      release_summary_cs:
+        description: 'Stručný český souhrn změn této verze (volitelné, jinak se použije CHANGELOG_CS.json)'
+        required: false
+        type: string
+      release_changes_cs:
+        description: 'Jednotlivé body změn česky oddělené znakem ; (volitelné)'
+        required: false
+        type: string
 
 jobs:
   build-and-deploy:
@@ -79,12 +88,105 @@ jobs:
           ./gradlew assembleRelease --no-daemon
           cp app/build/outputs/apk/release/app-release.apk bds-infocip.apk
 
+      - name: Prepare Czech Release Notes
+        id: release_notes
+        env:
+          VERSION_CODE: ${{ github.run_number }}
+          VERSION_NAME: 1.0.${{ github.run_number }}
+          MANUAL_SUMMARY_CS: ${{ github.event.inputs.release_summary_cs }}
+          MANUAL_CHANGES_CS: ${{ github.event.inputs.release_changes_cs }}
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          node <<'EOF'
+          const fs = require('fs');
+          const path = require('path');
+
+          const versionName = String(process.env.VERSION_NAME || '');
+          const versionCode = Number(process.env.VERSION_CODE || 0);
+          const changelogPath = path.join(process.cwd(), 'CHANGELOG_CS.json');
+          const changelog = fs.existsSync(changelogPath)
+            ? JSON.parse(fs.readFileSync(changelogPath, 'utf8'))
+            : {};
+
+          const defaultSummary = changelog.defaultSummary || 'Aktualizace přináší vylepšení správy čipů, revizí a synchronizace s databází BDS Portál.';
+          const defaultHighlights = Array.isArray(changelog.defaultHighlights) && changelog.defaultHighlights.length > 0
+            ? changelog.defaultHighlights
+            : [
+                'Plná synchronizace dat o čipech, bytech a revizích se sdílenou databází BDS Portál',
+                'Spolehlivé stahování a instalace aktualizací přímo v aplikaci',
+                'Vylepšení stability a přehlednosti uživatelského rozhraní',
+              ];
+
+          function isLikelyEnglishOrTooShort(text) {
+            const clean = String(text || '').trim();
+            if (!clean || clean.length < 24) return true;
+            const lower = clean.toLowerCase();
+            if (/^(feat|fix|chore|docs|style|refactor|perf|test|build|ci|merge|sync|update|add|remove|delete|bump|revert|initial|wip)(\s*[\(:\/]|\s+)/i.test(lower)) {
+              return true;
+            }
+            const hasCzechDiacritics = /[áčďéěíňóřšťúůýž]/i.test(clean);
+            const hasCzechWords = /\b(čip|čipy|čipů|byt|bytu|dveře|dveří|revize|revizi|protokol|aktualizace|oprava|úprava|přidáno|změna|zobrazení|ověřeno|synchronizace|databáze|aplikace|vylepšení|sjednocení)\b/i.test(lower);
+            const hasEnglishWords = /\b(the|and|with|for|from|into|update|updates|updated|added|add|fix|fixed|fixes|remove|removed|change|changes|changed|chip|chips|door|doors|dialog|screen|sync|commit|release|version|build|branch|merge|feature|bug|error|issue|button|card|list|view|state|file|files|code|refactor|support|improve|improved|detail|details|badge|status|resident|apartment|history|notes|auto|automatic)\b/i.test(lower);
+            if (hasEnglishWords && !hasCzechDiacritics) return true;
+            if (!hasCzechDiacritics && !hasCzechWords) return true;
+            return false;
+          }
+
+          const manualSummary = String(process.env.MANUAL_SUMMARY_CS || '').trim();
+          const manualChanges = String(process.env.MANUAL_CHANGES_CS || '')
+            .split(/\s*[;\n]\s*/)
+            .map((s) => s.trim().replace(/^[-*•]\s*/, ''))
+            .filter(Boolean);
+
+          const exactEntry = changelog.releases && changelog.releases[versionName];
+          const latestEntry = changelog.latest || {};
+          const commitLines = String(process.env.COMMIT_MESSAGE || '')
+            .split(/\r?\n/)
+            .map((l) => l.trim().replace(/^[-*•]\s*/, ''))
+            .filter(Boolean);
+          const commitLooksCzech = commitLines.length > 0 && !isLikelyEnglishOrTooShort(commitLines[0]);
+
+          let popisZmen = '';
+          let zmeny = [];
+
+          if (manualSummary) {
+            popisZmen = manualSummary;
+            zmeny = manualChanges.length > 0 ? manualChanges : (Array.isArray(latestEntry.zmeny) ? latestEntry.zmeny : defaultHighlights);
+          } else if (exactEntry && exactEntry.popisZmen) {
+            popisZmen = exactEntry.popisZmen;
+            zmeny = Array.isArray(exactEntry.zmeny) && exactEntry.zmeny.length > 0 ? exactEntry.zmeny : defaultHighlights;
+          } else if (latestEntry && latestEntry.popisZmen && !isLikelyEnglishOrTooShort(latestEntry.popisZmen)) {
+            popisZmen = latestEntry.popisZmen;
+            zmeny = Array.isArray(latestEntry.zmeny) && latestEntry.zmeny.length > 0 ? latestEntry.zmeny : defaultHighlights;
+          } else if (commitLooksCzech) {
+            popisZmen = commitLines[0];
+            zmeny = commitLines.length > 1 ? commitLines.slice(1) : defaultHighlights;
+          } else {
+            popisZmen = defaultSummary;
+            zmeny = defaultHighlights;
+          }
+
+          const bodyMd = [
+            `## BDS INFO čip v${versionName} (sestavení #${versionCode})`,
+            '',
+            popisZmen,
+            '',
+            '### Přehled změn a vylepšení',
+            ...zmeny.map((item) => `- ${item}`),
+          ].join('\n');
+
+          fs.writeFileSync('release_notes_cs.md', bodyMd, 'utf8');
+          fs.writeFileSync('release_notes_cs.json', JSON.stringify({ popisZmen, zmeny }, null, 2), 'utf8');
+          console.log('Prepared Czech release notes:\n' + bodyMd);
+          EOF
+
       - name: Publish APK to spoustaml/bds-infocip-dist GitHub Release (latest)
         uses: softprops/action-gh-release@v2
         with:
           repository: spoustaml/bds-infocip-dist
           tag_name: latest
           name: "BDS INFO čip v1.0.${{ github.run_number }} (build #${{ github.run_number }})"
+          body_path: release_notes_cs.md
           files: bds-infocip.apk
           token: ${{ secrets.RELEASE_TOKEN }}
           make_latest: true
@@ -96,11 +198,11 @@ jobs:
           VERSION_NAME: 1.0.${{ github.run_number }}
           APK_URL: https://github.com/spoustaml/bds-infocip-dist/releases/latest/download/bds-infocip.apk
           FIRESTORE_DATABASE_ID: ai-studio-bdsportl-4a9a5079-083b-41be-b8b4-ebf5ceeae750
-          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
         run: |
           npm init -y >/dev/null 2>&1
           npm install firebase-admin --no-save --silent
           node <<'EOF'
+          const fs = require('fs');
           const admin = require('firebase-admin');
           const { getFirestore, FieldValue } = require('firebase-admin/firestore');
 
@@ -121,14 +223,61 @@ jobs:
           const versionCode = Number(process.env.VERSION_CODE);
           const versionName = String(process.env.VERSION_NAME);
           const apkUrl = String(process.env.APK_URL);
-          const rawCommitMsg = String(process.env.COMMIT_MESSAGE || '').trim();
-          const lines = rawCommitMsg
-            .split(/\r?\n/)
-            .map((l) => l.trim().replace(/^[-*•]\s*/, ''))
-            .filter(Boolean);
-          const popisZmen = lines[0] || 'Vylepšení přímé aktualizace v aplikaci, přehledu změn a sjednoceného A4 předávacího protokolu.';
-          const zmeny = lines.length > 1 ? lines.slice(1) : [popisZmen];
+
+          const changelog = fs.existsSync('CHANGELOG_CS.json')
+            ? JSON.parse(fs.readFileSync('CHANGELOG_CS.json', 'utf8'))
+            : {};
+          const prepared = JSON.parse(fs.readFileSync('release_notes_cs.json', 'utf8'));
+          const popisZmen = prepared.popisZmen;
+          const zmeny = prepared.zmeny;
+          const defaultHighlights = Array.isArray(changelog.defaultHighlights) ? changelog.defaultHighlights : [];
           const todayCz = new Intl.DateTimeFormat('cs-CZ', { day: '2-digit', month: '2-digit', year: 'numeric' }).format(new Date());
+
+          function isLikelyEnglishOrTooShort(text) {
+            const clean = String(text || '').trim();
+            if (!clean || clean.length < 24) return true;
+            const lower = clean.toLowerCase();
+            if (/^(feat|fix|chore|docs|style|refactor|perf|test|build|ci|merge|sync|update|add|remove|delete|bump|revert|initial|wip)(\s*[\(:\/]|\s+)/i.test(lower)) {
+              return true;
+            }
+            const hasCzechDiacritics = /[áčďéěíňóřšťúůýž]/i.test(clean);
+            const hasCzechWords = /\b(čip|čipy|čipů|byt|bytu|dveře|dveří|revize|revizi|protokol|aktualizace|oprava|úprava|přidáno|změna|zobrazení|ověřeno|synchronizace|databáze|aplikace|vylepšení|sjednocení)\b/i.test(lower);
+            const hasEnglishWords = /\b(the|and|with|for|from|into|update|updates|updated|added|add|fix|fixed|fixes|remove|removed|change|changes|changed|chip|chips|door|doors|dialog|screen|sync|commit|release|version|build|branch|merge|feature|bug|error|issue|button|card|list|view|state|file|files|code|refactor|support|improve|improved|detail|details|badge|status|resident|apartment|history|notes|auto|automatic)\b/i.test(lower);
+            if (hasEnglishWords && !hasCzechDiacritics) return true;
+            if (!hasCzechDiacritics && !hasCzechWords) return true;
+            return false;
+          }
+
+          function sanitizeHistoryEntry(item) {
+            if (!item || typeof item !== 'object') return null;
+            const vName = String(item.versionName || '').trim();
+            const vCode = Number(item.versionCode || 0);
+            const knownCz = changelog.releases && changelog.releases[vName];
+            if (knownCz) {
+              return {
+                versionCode: vCode || Number(knownCz.versionCode || 0),
+                versionName: vName,
+                datum: String(item.datum || knownCz.datum || todayCz),
+                popisZmen: knownCz.popisZmen,
+                zmeny: Array.isArray(knownCz.zmeny) ? knownCz.zmeny : defaultHighlights,
+              };
+            }
+            const rawSummary = String(item.popisZmen || '').trim();
+            const rawHighlights = Array.isArray(item.zmeny)
+              ? item.zmeny.map((s) => String(s || '').trim()).filter(Boolean)
+              : [];
+            const needsCzechFallback = isLikelyEnglishOrTooShort(rawSummary);
+            const cleanHighlights = rawHighlights.filter((h) => !isLikelyEnglishOrTooShort(h));
+            return {
+              versionCode: vCode,
+              versionName: vName,
+              datum: String(item.datum || todayCz),
+              popisZmen: needsCzechFallback
+                ? `Automatické sestavení verze v${vName} – vylepšení synchronizace s BDS Portálem, správy čipů a stability aplikace.`
+                : rawSummary,
+              zmeny: cleanHighlights.length > 0 ? cleanHighlights : defaultHighlights,
+            };
+          }
 
           async function updateVersionDoc() {
             const docRef = db.collection('nastaveni').doc('infocip_verze');
@@ -136,9 +285,10 @@ jobs:
             const existingHistory = snap.exists && Array.isArray(snap.data()?.historieVerzi)
               ? snap.data().historieVerzi
               : [];
-            const filteredHistory = existingHistory.filter(
-              (item) => item && item.versionName !== versionName && Number(item.versionCode) !== versionCode
-            );
+            const sanitizedExisting = existingHistory
+              .filter((item) => item && item.versionName !== versionName && Number(item.versionCode) !== versionCode)
+              .map(sanitizeHistoryEntry)
+              .filter(Boolean);
             const newEntry = {
               versionCode,
               versionName,
@@ -146,7 +296,7 @@ jobs:
               popisZmen,
               zmeny,
             };
-            const updatedHistory = [newEntry, ...filteredHistory].slice(0, 20);
+            const updatedHistory = [newEntry, ...sanitizedExisting].slice(0, 20);
 
             await docRef.set(
               {

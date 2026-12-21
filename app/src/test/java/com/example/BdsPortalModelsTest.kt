@@ -626,6 +626,53 @@ class BdsPortalModelsTest {
     }
 
     @Test
+    fun `InfocipVerzeDocument filters out short English commit messages and shows detailed Czech history`() {
+        assertEquals(true, com.example.data.firebase.InfocipVerzeDocument.isLikelyEnglishOrTooShort("feat: add chip status badge"))
+        assertEquals(true, com.example.data.firebase.InfocipVerzeDocument.isLikelyEnglishOrTooShort("Sync changes from AI Studio"))
+        assertEquals(true, com.example.data.firebase.InfocipVerzeDocument.isLikelyEnglishOrTooShort("Update app"))
+        assertEquals(true, com.example.data.firebase.InfocipVerzeDocument.isLikelyEnglishOrTooShort("Krátká zpráva"))
+        assertEquals(
+            false,
+            com.example.data.firebase.InfocipVerzeDocument.isLikelyEnglishOrTooShort(
+                "Zobrazení stavu ověření čipů přímo v detailu bytu a sjednocení pravidel s BDS Portálem."
+            )
+        )
+
+        val remoteWithEnglish = com.example.data.firebase.InfocipVerzeDocument.fromMap(
+            mapOf(
+                "versionCode" to 12L,
+                "versionName" to "1.0.12",
+                "popisZmen" to "feat: show verification badge in apartment detail",
+                "zmeny" to listOf("feat: show verification badge in apartment detail"),
+                "historieVerzi" to listOf(
+                    mapOf(
+                        "versionCode" to 8L,
+                        "versionName" to "1.0.8",
+                        "datum" to "18.12.2026",
+                        "popisZmen" to "Sync changes from AI Studio",
+                        "zmeny" to listOf("Sync changes from AI Studio")
+                    )
+                )
+            )
+        )
+
+        assertEquals(
+            com.example.data.firebase.InfocipVerzeDocument.DEFAULT_UPDATE_SUMMARY,
+            remoteWithEnglish.resolvedReleaseNotesSummary
+        )
+        assertEquals(
+            com.example.data.firebase.InfocipVerzeDocument.DEFAULT_UPDATE_HIGHLIGHTS,
+            remoteWithEnglish.resolvedReleaseHighlights
+        )
+
+        val merged = com.example.data.firebase.InfocipVerzeDocument.resolveMergedHistory(remoteWithEnglish)
+        val v8 = merged.first { it.versionName == "1.0.8" }
+        assert(v8.summary.contains("Automatické sestavení verze v1.0.8"))
+        assert(v8.highlights.isNotEmpty())
+        assertEquals(false, v8.summary.contains("AI Studio"))
+    }
+
+    @Test
     fun `AppUpdateLauncher resolves updates cache file, validates APK ZIP magic header, and deletes stale cached APK files`() {
         val tempCacheDir = java.nio.file.Files.createTempDirectory("bds-cache-test").toFile()
         try {

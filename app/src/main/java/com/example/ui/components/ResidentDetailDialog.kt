@@ -8,6 +8,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -30,9 +32,12 @@ import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.Group
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Nfc
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -54,11 +59,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.data.firebase.CipDocument
+import com.example.data.firebase.CipRevisionStatus
 import com.example.data.firebase.HandoverActionType
 import com.example.data.firebase.ObyvatelDocument
 import com.example.data.firebase.PredavaciProtokolRecord
 import com.example.domain.HandoverProtocolFormatter
 import com.example.ui.ResidentPopupState
+import java.text.SimpleDateFormat
+import java.util.Locale
 import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.AmberWarningBg
 import com.example.ui.theme.BdsIceBlueBg
@@ -275,6 +283,9 @@ fun ResidentDetailDialog(
                             modifier = Modifier.padding(14.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
+                            val verifiedActiveCount = popup.activeChips.count {
+                                it.revisionStatus == CipRevisionStatus.VERIFIED
+                            }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -286,21 +297,50 @@ fun ResidentDetailDialog(
                                     fontWeight = FontWeight.Bold,
                                     color = BdsNavy
                                 )
-                                Surface(
-                                    shape = RoundedCornerShape(8.dp),
-                                    color = if (popup.activeChips.isNotEmpty()) EmeraldSuccess else MaterialTheme.colorScheme.surfaceVariant
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text(
-                                        text = "Aktivní: ${popup.activeChips.size}",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = FontWeight.Bold,
-                                        color = if (popup.activeChips.isNotEmpty()) {
-                                            MaterialTheme.colorScheme.onPrimary
-                                        } else {
-                                            MaterialTheme.colorScheme.onSurfaceVariant
-                                        },
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                                    )
+                                    if (popup.activeChips.isNotEmpty()) {
+                                        val allVerified = verifiedActiveCount == popup.activeChips.size
+                                        Surface(
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = if (allVerified) EmeraldSuccessBg else AmberWarningBg,
+                                            border = BorderStroke(
+                                                1.dp,
+                                                if (allVerified) {
+                                                    EmeraldSuccess.copy(alpha = 0.4f)
+                                                } else {
+                                                    AmberWarning.copy(alpha = 0.4f)
+                                                }
+                                            ),
+                                            modifier = Modifier.testTag("resident_verified_count_badge")
+                                        ) {
+                                            Text(
+                                                text = "Ověřeno: $verifiedActiveCount/${popup.activeChips.size}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (allVerified) EmeraldSuccess else AmberWarning,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                            )
+                                        }
+                                    }
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = if (popup.activeChips.isNotEmpty()) EmeraldSuccess else MaterialTheme.colorScheme.surfaceVariant
+                                    ) {
+                                        Text(
+                                            text = "Aktivní: ${popup.activeChips.size}",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (popup.activeChips.isNotEmpty()) {
+                                                MaterialTheme.colorScheme.onPrimary
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                        )
+                                    }
                                 }
                             }
 
@@ -527,6 +567,7 @@ private fun ResidentInfoRow(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ResidentChipRow(
     cip: CipDocument,
@@ -536,6 +577,10 @@ private fun ResidentChipRow(
     val bg = if (isActive) MaterialTheme.colorScheme.surface else CoralErrorBg.copy(alpha = 0.55f)
     val tint = if (isActive) EmeraldSuccess else CoralError
     val badgeBg = if (isActive) EmeraldSuccessBg else CoralErrorBg
+    val revStatus = cip.revisionStatus
+    val revDateText = cip.posledniRevize?.toDate()?.let { date ->
+        SimpleDateFormat("dd.MM.yyyy", Locale("cs", "CZ")).format(date)
+    }
     Surface(
         shape = RoundedCornerShape(8.dp),
         color = bg,
@@ -543,60 +588,128 @@ private fun ResidentChipRow(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
+            .testTag("resident_chip_row_${cip.kartaCislo}")
     ) {
-        Row(
+        Column(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Row(
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.weight(1f)
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Icon(
-                    imageVector = if (isActive) Icons.Filled.CheckCircle else Icons.Filled.Nfc,
-                    contentDescription = null,
-                    tint = tint,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Column {
-                    Text(
-                        text = cip.kartaCislo,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontFamily = JetBrainsMonoFontFamily,
-                        fontWeight = FontWeight.Bold,
-                        color = BdsNavy
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = if (isActive) Icons.Filled.CheckCircle else Icons.Filled.Nfc,
+                        contentDescription = null,
+                        tint = tint,
+                        modifier = Modifier.size(18.dp)
                     )
-                    if (cip.puvodniOznaceni.isNotBlank() || cip.poznamka.isNotBlank()) {
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Column {
                         Text(
-                            text = listOf(cip.puvodniOznaceni, cip.poznamka)
-                                .filter { it.isNotBlank() }
-                                .joinToString(" • "),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            text = cip.kartaCislo,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontFamily = JetBrainsMonoFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            color = BdsNavy
+                        )
+                        if (cip.puvodniOznaceni.isNotBlank() || cip.poznamka.isNotBlank()) {
+                            Text(
+                                text = listOf(cip.puvodniOznaceni, cip.poznamka)
+                                    .filter { it.isNotBlank() }
+                                    .joinToString(" • "),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = badgeBg
+                ) {
+                    Text(
+                        text = if (isActive) "AKTIVNÍ" else "DEAKTIVOVÁN",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = tint,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                    )
+                }
+            }
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                val (revBg, revFg, revBorder, revIcon, revLabel) = when (revStatus) {
+                    CipRevisionStatus.VERIFIED -> RevisionBadgeStyle(
+                        bg = EmeraldSuccessBg,
+                        fg = EmeraldSuccess,
+                        border = EmeraldSuccess.copy(alpha = 0.35f),
+                        icon = Icons.Filled.VerifiedUser,
+                        label = if (revDateText != null) "Ověřeno • $revDateText" else "Ověřeno"
+                    )
+                    CipRevisionStatus.PENDING_REVISION -> RevisionBadgeStyle(
+                        bg = AmberWarningBg,
+                        fg = AmberWarning,
+                        border = AmberWarning.copy(alpha = 0.4f),
+                        icon = Icons.Filled.WarningAmber,
+                        label = "Čeká na revizi"
+                    )
+                    CipRevisionStatus.NO_REVISION -> RevisionBadgeStyle(
+                        bg = MaterialTheme.colorScheme.surfaceVariant,
+                        fg = MaterialTheme.colorScheme.onSurfaceVariant,
+                        border = MaterialTheme.colorScheme.outlineVariant,
+                        icon = Icons.Filled.Info,
+                        label = "Neověřeno"
+                    )
+                }
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = revBg,
+                    border = BorderStroke(1.dp, revBorder),
+                    modifier = Modifier.testTag("resident_chip_revision_badge_${cip.kartaCislo}")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = revIcon,
+                            contentDescription = null,
+                            tint = revFg,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = revLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = revFg
                         )
                     }
                 }
             }
-            Spacer(modifier = Modifier.width(8.dp))
-            Surface(
-                shape = RoundedCornerShape(6.dp),
-                color = badgeBg
-            ) {
-                Text(
-                    text = if (isActive) "AKTIVNÍ" else "DEAKTIVOVÁN",
-                    style = MaterialTheme.typography.labelSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = tint,
-                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
-                )
-            }
         }
     }
 }
+
+private data class RevisionBadgeStyle(
+    val bg: androidx.compose.ui.graphics.Color,
+    val fg: androidx.compose.ui.graphics.Color,
+    val border: androidx.compose.ui.graphics.Color,
+    val icon: androidx.compose.ui.graphics.vector.ImageVector,
+    val label: String
+)
 
 @Composable
 private fun HandoverHistoryItemCard(

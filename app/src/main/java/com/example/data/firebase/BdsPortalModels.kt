@@ -1316,20 +1316,22 @@ data class InfocipVerzeDocument(
         "Je k dispozici nová verze BDS INFO čip (v$versionName). Chcete ji nyní stáhnout a nainstalovat?"
 
     /**
-     * Basic summary of changes brought by this update for the update offer dialog.
+     * Detailed Czech summary of changes brought by this update for the update offer dialog.
+     * Automatically ignores short or English git commit messages pushed to Firestore.
      */
     val resolvedReleaseNotesSummary: String
         get() {
-            val clean = releaseNotes.trim()
-            if (clean.isNotEmpty()) {
-                val firstLine = clean.lines().firstOrNull { it.isNotBlank() }?.trim().orEmpty()
-                if (firstLine.isNotEmpty()) {
-                    return firstLine.removePrefix("•").removePrefix("-").trim()
-                }
-            }
             val matchedBuiltIn = BUILT_IN_RELEASE_HISTORY.firstOrNull {
                 it.versionName.equals(versionName, ignoreCase = true) ||
                     (versionCode > 0 && it.versionCode == versionCode)
+            }
+            val clean = releaseNotes.trim()
+            if (clean.isNotEmpty()) {
+                val firstLine = clean.lines().firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+                    .removePrefix("•").removePrefix("-").trim()
+                if (firstLine.isNotEmpty() && !isLikelyEnglishOrTooShort(firstLine)) {
+                    return firstLine
+                }
             }
             if (matchedBuiltIn != null && matchedBuiltIn.summary.isNotBlank()) {
                 return matchedBuiltIn.summary
@@ -1338,15 +1340,19 @@ data class InfocipVerzeDocument(
         }
 
     /**
-     * Bullet-point highlights of changes brought by this update for the update offer dialog.
+     * Bullet-point Czech highlights of changes brought by this update for the update offer dialog.
+     * Automatically falls back to detailed Czech bullets if remote bullets are empty, too short, or English.
      */
     val resolvedReleaseHighlights: List<String>
         get() {
-            if (releaseHighlights.isNotEmpty()) return releaseHighlights
             val matchedBuiltIn = BUILT_IN_RELEASE_HISTORY.firstOrNull {
                 it.versionName.equals(versionName, ignoreCase = true) ||
                     (versionCode > 0 && it.versionCode == versionCode)
             }
+            val cleanCzechHighlights = releaseHighlights
+                .map { it.trim().removePrefix("•").removePrefix("-").trim() }
+                .filter { it.isNotEmpty() && !isLikelyEnglishOrTooShort(it) }
+            if (cleanCzechHighlights.isNotEmpty()) return cleanCzechHighlights
             if (matchedBuiltIn != null && matchedBuiltIn.highlights.isNotEmpty()) {
                 return matchedBuiltIn.highlights
             }
@@ -1357,13 +1363,70 @@ data class InfocipVerzeDocument(
         const val DEFAULT_APK_URL = "https://github.com/spoustaml/bds-infocip-dist/releases/latest/download/bds-infocip.apk"
         const val DIALOG_TITLE = "Dostupná aktualizace aplikace"
         const val DEFAULT_UPDATE_SUMMARY =
-            "Aktualizace přináší vylepšení funkcí čtečky, předávacích protokolů a synchronizace s databází BDS Portál."
+            "Aktualizace přináší vylepšení správy čipů, revizí, přístupů ke dveřím a synchronizace s databází BDS Portál."
 
         val DEFAULT_UPDATE_HIGHLIGHTS: List<String> = listOf(
-            "Spolehlivější stahování a přímá instalace aktualizací uvnitř aplikace",
-            "Sjednocený A4 předávací protokol čipů s webovým BDS Portálem (tisk i PDF export)",
-            "Zrychlení synchronizace s kolekcemi cipy a obyvatele včetně offline režimu"
+            "Plná synchronizace dat o čipech, bytech, revizích a dveřích se sdílenou databází BDS Portál",
+            "Bezpečné přímé stahování a instalace aktualizací uvnitř aplikace s ukazatelem průběhu",
+            "Průběžná vylepšení stability, offline režimu a přehlednosti uživatelského rozhraní"
         )
+
+        private val ENGLISH_COMMIT_PREFIX_REGEX = Regex(
+            """^(feat|fix|chore|docs|style|refactor|perf|test|build|ci|merge|sync|update|add|remove|delete|bump|revert|initial|wip)(\s*[\(:/]|\s+)""",
+            RegexOption.IGNORE_CASE
+        )
+        private val CZECH_DIACRITICS_REGEX = Regex("""[áčďéěíňóřšťúůýžÁČĎÉĚÍŇÓŘŠŤÚŮÝŽ]""")
+        private val CZECH_KEYWORDS_REGEX = Regex(
+            """\b(čip|čipy|čipů|byt|bytu|dveře|dveří|revize|revizi|protokol|aktualizace|oprava|úprava|přidáno|změna|zobrazení|ověřeno|synchronizace|databáze|aplikace|vylepšení|sjednocení)\b""",
+            RegexOption.IGNORE_CASE
+        )
+        private val ENGLISH_KEYWORDS_REGEX = Regex(
+            """\b(the|and|with|for|from|into|update|updates|updated|added|add|fix|fixed|fixes|remove|removed|change|changes|changed|chip|chips|door|doors|dialog|screen|sync|commit|release|version|build|branch|merge|feature|bug|error|issue|button|card|list|view|state|file|files|code|refactor|support|improve|improved|detail|details|badge|status|resident|apartment|history|notes|auto|automatic)\b""",
+            RegexOption.IGNORE_CASE
+        )
+
+        /**
+         * Detects raw git commit messages that are English or too short for Czech end-user UI.
+         */
+        fun isLikelyEnglishOrTooShort(text: String): Boolean {
+            val clean = text.trim()
+            if (clean.length < 24) return true
+            if (ENGLISH_COMMIT_PREFIX_REGEX.containsMatchIn(clean)) return true
+            val hasDiacritics = CZECH_DIACRITICS_REGEX.containsMatchIn(clean)
+            val hasCzechWords = CZECH_KEYWORDS_REGEX.containsMatchIn(clean)
+            val hasEnglishWords = ENGLISH_KEYWORDS_REGEX.containsMatchIn(clean)
+            if (hasEnglishWords && !hasDiacritics) return true
+            if (!hasDiacritics && !hasCzechWords) return true
+            return false
+        }
+
+        private fun sanitizeEntryToCzech(entry: AppUpdateReleaseEntry): AppUpdateReleaseEntry {
+            val matchedBuiltIn = BUILT_IN_RELEASE_HISTORY.firstOrNull {
+                it.versionName.equals(entry.versionName, ignoreCase = true) ||
+                    (entry.versionCode > 0 && it.versionCode == entry.versionCode)
+            }
+            if (matchedBuiltIn != null) {
+                val summaryOk = !isLikelyEnglishOrTooShort(entry.summary)
+                val cleanHighlights = entry.highlights.filter { !isLikelyEnglishOrTooShort(it) }
+                return entry.copy(
+                    releaseDate = entry.releaseDate.ifBlank { matchedBuiltIn.releaseDate },
+                    summary = if (summaryOk) entry.summary else matchedBuiltIn.summary,
+                    highlights = if (cleanHighlights.isNotEmpty()) cleanHighlights else matchedBuiltIn.highlights
+                )
+            }
+            val needsSummaryFallback = isLikelyEnglishOrTooShort(entry.summary)
+            val cleanHighlights = entry.highlights
+                .map { it.trim().removePrefix("•").removePrefix("-").trim() }
+                .filter { it.isNotEmpty() && !isLikelyEnglishOrTooShort(it) }
+            return entry.copy(
+                summary = if (needsSummaryFallback) {
+                    "Automatické sestavení verze v${entry.versionName} – vylepšení synchronizace s BDS Portálem, správy čipů a stability aplikace."
+                } else {
+                    entry.summary
+                },
+                highlights = if (cleanHighlights.isNotEmpty()) cleanHighlights else DEFAULT_UPDATE_HIGHLIGHTS
+            )
+        }
 
         /**
          * Built-in chronological release history of BDS - Info čip (newest first).
@@ -1425,7 +1488,8 @@ data class InfocipVerzeDocument(
 
         /**
          * Merges any remote release history from Firestore (`nastaveni/infocip_verze`)
-         * with the built-in release history, ordered newest first without duplicates.
+         * with the built-in release history, ordered newest first without duplicates,
+         * and ensures every entry is displayed in detailed Czech.
          */
         fun resolveMergedHistory(remoteDoc: InfocipVerzeDocument?): List<AppUpdateReleaseEntry> {
             val byVersionName = linkedMapOf<String, AppUpdateReleaseEntry>()
@@ -1441,13 +1505,13 @@ data class InfocipVerzeDocument(
                     summary = remoteDoc.resolvedReleaseNotesSummary,
                     highlights = remoteDoc.resolvedReleaseHighlights
                 )
-                byVersionName[topEntry.versionName.lowercase()] = topEntry
+                byVersionName[topEntry.versionName.lowercase()] = sanitizeEntryToCzech(topEntry)
             }
 
             remoteDoc?.remoteHistory?.forEach { entry ->
                 val key = entry.versionName.lowercase()
                 if (key.isNotBlank() && !byVersionName.containsKey(key)) {
-                    byVersionName[key] = entry
+                    byVersionName[key] = sanitizeEntryToCzech(entry)
                 }
             }
 
