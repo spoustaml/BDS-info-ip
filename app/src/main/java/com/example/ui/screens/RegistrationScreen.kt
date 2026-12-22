@@ -802,6 +802,14 @@ private fun AdminManagementCard(
         }
 
         Spacer(modifier = Modifier.height(10.dp))
+        BdsIceBluePanel {
+            Text(
+                text = "Schválení zde povolí služby v mobilní aplikaci. Pro přístup ke sdílené databázi čipů a obyvatel musí být stejný Google účet schválen také ve webovém BDS Portálu (Správa uživatelů).",
+                style = MaterialTheme.typography.bodySmall,
+                color = BdsNavy
+            )
+        }
+        Spacer(modifier = Modifier.height(10.dp))
         BdsSectionEyebrow(
             text = "Žádosti k registraci a uživatelé (${sortedRegistrations.size})"
         )

@@ -88,6 +88,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -993,7 +994,16 @@ class MainViewModel(
     // --- FIREBASE PORTAL RETRY & REGISTRATION SYSTEM ---
 
     fun reconnectPortalStreams() {
-        portalReconnectNonce.value += 1
+        viewModelScope.launch {
+            try {
+                Firebase.auth.currentUser?.getIdToken(true)?.await()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Nepodařilo se obnovit Firebase ID token před znovupřipojením", e)
+            }
+            portalReconnectNonce.value += 1
+        }
     }
 
     fun clearFirebaseMessages() {
@@ -1009,6 +1019,7 @@ class MainViewModel(
         } else {
             "Google účet připojen k projektu ${portalRepository.projectId}."
         }
+        reconnectPortalStreams()
     }
 
     fun reportFirebaseAuthError(message: String) {

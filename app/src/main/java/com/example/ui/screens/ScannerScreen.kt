@@ -86,6 +86,7 @@ fun ScannerScreen(
     onOpenRegistration: () -> Unit,
     onRequireNfcRegistration: () -> Unit,
     onGoogleSignInClick: () -> Unit,
+    onSwitchGoogleAccount: () -> Unit,
     onReconnectPortal: () -> Unit,
     onStartRevisionMode: () -> Unit,
     onInspectScan: (ScanHistoryEntity) -> Unit,
@@ -289,6 +290,11 @@ fun ScannerScreen(
         if (portalDb.connectionStatus == PortalConnectionStatus.AUTH_REQUIRED ||
             portalDb.connectionStatus == PortalConnectionStatus.ERROR
         ) {
+            val isPermissionDenied =
+                portalDb.errorMessage?.contains("PERMISSION_DENIED", ignoreCase = true) == true
+            val signedInEmail = uiState.firebasePortal.googleEmail.ifBlank {
+                uiState.firebasePortal.myRegistration?.email.orEmpty()
+            }
             item {
                 Surface(
                     shape = MaterialTheme.shapes.large,
@@ -303,20 +309,31 @@ fun ScannerScreen(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = if (portalDb.connectionStatus == PortalConnectionStatus.AUTH_REQUIRED) {
-                                "Databáze ${portalDb.projectId} vyžaduje přihlášení Googlem"
-                            } else {
-                                "Databáze ${portalDb.projectId}: ${portalDb.connectionStatus.labelCs}"
+                            text = when {
+                                portalDb.connectionStatus == PortalConnectionStatus.AUTH_REQUIRED ->
+                                    "Databáze ${portalDb.projectId} vyžaduje přihlášení Googlem"
+                                isPermissionDenied && uiState.firebasePortal.isSignedIn ->
+                                    "Přístup k databázi BDS Portál zamítnut"
+                                else ->
+                                    "Databáze ${portalDb.projectId}: ${portalDb.connectionStatus.labelCs}"
                             },
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
                             color = CoralError
                         )
                         Text(
-                            text = if (portalDb.connectionStatus == PortalConnectionStatus.AUTH_REQUIRED) {
-                                "Pro načtení čipů a obyvatel ze sdílené databáze ${portalDb.databaseName} se přihlaste Google účtem."
-                            } else {
-                                portalDb.errorMessage ?: "Zkontrolujte připojení a pravidla Firestore (${portalDb.databaseName})."
+                            text = when {
+                                portalDb.connectionStatus == PortalConnectionStatus.AUTH_REQUIRED ->
+                                    "Pro načtení čipů a obyvatel ze sdílené databáze ${portalDb.databaseName} se přihlaste Google účtem."
+                                isPermissionDenied && uiState.firebasePortal.isSignedIn ->
+                                    buildString {
+                                        append("Přihlášený Google účet")
+                                        if (signedInEmail.isNotBlank()) append(" ($signedInEmail)")
+                                        append(" zatím nemá schválený přístup ke sdílené databázi webového BDS Portálu.\n\n")
+                                        append("Schválení v mobilních Službách je samostatné. Pro načtení čipů a obyvatel je nutné tento Google účet registrovat a schválit také ve webovém BDS Portálu (Správa uživatelů).")
+                                    }
+                                else ->
+                                    portalDb.errorMessage ?: "Zkontrolujte připojení a pravidla Firestore (${portalDb.databaseName})."
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurface
@@ -328,13 +345,25 @@ fun ScannerScreen(
                             BdsOutlinedActionButton(
                                 text = "Znovu připojit",
                                 onClick = onReconnectPortal,
-                                modifier = Modifier.weight(1f)
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("scanner_reconnect_portal_button")
                             )
                             if (!uiState.firebasePortal.isSignedIn) {
                                 BdsPrimaryButton(
                                     text = "Přihlásit Googlem",
                                     onClick = onGoogleSignInClick,
-                                    modifier = Modifier.weight(1.2f)
+                                    modifier = Modifier
+                                        .weight(1.2f)
+                                        .testTag("scanner_google_sign_in_button")
+                                )
+                            } else if (isPermissionDenied) {
+                                BdsPrimaryButton(
+                                    text = "Přepnout účet",
+                                    onClick = onSwitchGoogleAccount,
+                                    modifier = Modifier
+                                        .weight(1.1f)
+                                        .testTag("scanner_switch_google_account_button")
                                 )
                             }
                         }

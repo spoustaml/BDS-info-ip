@@ -114,6 +114,7 @@ fun DatabaseScreen(
     onSaveTemplateXlsx: () -> Unit,
     onReconnectPortal: () -> Unit,
     onGoogleSignInClick: () -> Unit,
+    onSwitchGoogleAccount: () -> Unit,
     onOpenRegistration: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -153,6 +154,11 @@ fun DatabaseScreen(
         if (portalDb.connectionStatus == PortalConnectionStatus.AUTH_REQUIRED ||
             portalDb.connectionStatus == PortalConnectionStatus.ERROR
         ) {
+            val isPermissionDenied =
+                portalDb.errorMessage?.contains("PERMISSION_DENIED", ignoreCase = true) == true
+            val signedInEmail = portal.googleEmail.ifBlank {
+                portal.myRegistration?.email.orEmpty()
+            }
             item {
                 Surface(
                     shape = MaterialTheme.shapes.large,
@@ -174,10 +180,13 @@ fun DatabaseScreen(
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = if (portalDb.connectionStatus == PortalConnectionStatus.AUTH_REQUIRED) {
-                                    "Databáze ${portalDb.projectId} vyžaduje přihlášení"
-                                } else {
-                                    "Chyba připojení k databázi ${portalDb.projectId}"
+                                text = when {
+                                    portalDb.connectionStatus == PortalConnectionStatus.AUTH_REQUIRED ->
+                                        "Databáze ${portalDb.projectId} vyžaduje přihlášení"
+                                    isPermissionDenied && portal.isSignedIn ->
+                                        "Přístup k databázi BDS Portál zamítnut"
+                                    else ->
+                                        "Chyba připojení k databázi ${portalDb.projectId}"
                                 },
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
@@ -188,8 +197,13 @@ fun DatabaseScreen(
                             text = when {
                                 portalDb.connectionStatus == PortalConnectionStatus.AUTH_REQUIRED ->
                                     "Sdílená databáze ${portalDb.databaseName} (projekt ${portalDb.projectId}) vyžaduje přihlášení Google účtem. Po přihlášení se kolekce cipy a obyvatele načtou automaticky."
-                                portalDb.errorMessage?.contains("PERMISSION_DENIED", ignoreCase = true) == true ->
-                                    "Přístup zamítnut (PERMISSION_DENIED): ${portalDb.errorMessage}\n\nZkontrolujte ve Firebase Console projektu ${portalDb.projectId} -> Firestore -> ${portalDb.databaseName} -> Rules, že přihlášený uživatel (${portal.googleEmail.ifBlank { "Google" }}) má oprávnění číst kolekce cipy a obyvatele."
+                                isPermissionDenied && portal.isSignedIn ->
+                                    buildString {
+                                        append("Přihlášený Google účet")
+                                        if (signedInEmail.isNotBlank()) append(" ($signedInEmail)")
+                                        append(" nemá oprávnění číst sdílenou databázi webového BDS Portálu (${portalDb.databaseName}).\n\n")
+                                        append("Schválení v mobilních Službách nestačí – stejný Google účet musí být schválen také přímo ve webovém BDS Portálu (Správa uživatelů). Po schválení klepněte na Znovu připojit.")
+                                    }
                                 else ->
                                     buildString {
                                         append(portalDb.errorMessage ?: "Nepodařilo se načíst data z Cloud Firestore.")
@@ -208,14 +222,27 @@ fun DatabaseScreen(
                                 text = "Znovu připojit",
                                 onClick = onReconnectPortal,
                                 icon = Icons.Filled.Refresh,
-                                modifier = Modifier.weight(1f)
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("database_reconnect_portal_button")
                             )
                             if (!portal.isSignedIn) {
                                 BdsPrimaryButton(
                                     text = "Přihlásit Googlem",
                                     onClick = onGoogleSignInClick,
                                     icon = Icons.Filled.VerifiedUser,
-                                    modifier = Modifier.weight(1.2f)
+                                    modifier = Modifier
+                                        .weight(1.2f)
+                                        .testTag("database_google_sign_in_button")
+                                )
+                            } else if (isPermissionDenied) {
+                                BdsPrimaryButton(
+                                    text = "Přepnout účet",
+                                    onClick = onSwitchGoogleAccount,
+                                    icon = Icons.Filled.VerifiedUser,
+                                    modifier = Modifier
+                                        .weight(1.1f)
+                                        .testTag("database_switch_google_account_button")
                                 )
                             }
                         }

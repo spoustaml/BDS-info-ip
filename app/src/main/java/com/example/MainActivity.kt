@@ -407,7 +407,6 @@ private fun BdsAppRoot(
             credentialManager = credentialManager,
             onAuthSuccess = {
                 viewModel.reportFirebaseAuthSuccess()
-                viewModel.reconnectPortalStreams()
             },
             onAuthError = { msg ->
                 viewModel.reportFirebaseAuthError(msg)
@@ -418,6 +417,17 @@ private fun BdsAppRoot(
                 scope.launch {
                     snackbarHostState.showSnackbar("Přihlášení Googlem bylo zrušeno.")
                 }
+            }
+        )
+    }
+
+    val triggerSwitchGoogleAccount: () -> Unit = {
+        GoogleAuthHelper.signOut(
+            credentialManager = credentialManager,
+            scope = scope,
+            onSignOutComplete = {
+                viewModel.clearFirebaseMessages()
+                triggerGoogleSignIn()
             }
         )
     }
@@ -733,6 +743,7 @@ private fun BdsAppRoot(
                                     restrictedFeaturePrompt = AppServiceFeature.NFC_SCAN
                                 },
                                 onGoogleSignInClick = triggerGoogleSignIn,
+                                onSwitchGoogleAccount = triggerSwitchGoogleAccount,
                                 onReconnectPortal = viewModel::reconnectPortalStreams,
                                 onStartRevisionMode = viewModel::openRevisionMode,
                                 onInspectScan = { item ->
@@ -794,6 +805,7 @@ private fun BdsAppRoot(
                                 },
                                 onReconnectPortal = viewModel::reconnectPortalStreams,
                                 onGoogleSignInClick = triggerGoogleSignIn,
+                                onSwitchGoogleAccount = triggerSwitchGoogleAccount,
                                 onOpenRegistration = viewModel::openRegistrationScreen
                             )
                         }
